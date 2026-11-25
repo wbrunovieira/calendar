@@ -89,6 +89,9 @@ Default account (checking) = **Mercado Pago** `6882e83a-b4fb-4cd5-b364-e0cfa61a9
 | Wise (USD) | `d8199fe6-efd5-4978-990b-f89a00f7fa8c` | CHECKING (USD) |
 | Cartão Pessoal Nubank | `00e3c475-d21f-43f5-89ba-399d312c5095` | CREDIT_CARD |
 | Cartão Mercado Pago | `73567965-1f0b-4d2e-868a-b1cfdc05fbbd` | CREDIT_CARD |
+| Cartão Carrefour | fecha 7, vence 12, limite 1.150 | CREDIT_CARD |
+| Cartão DM Visa | fecha 10, vence 16, limite 1.440 | CREDIT_CARD |
+| Conta DM | ag 0001, cc 497369-6, ligada ao DM Visa | CHECKING |
 | Caixinha Mercado Pago | `b7c6aba6-df07-4a70-be56-2676541ada58` | INVESTMENT |
 | Caixinha Nubank Pessoal | `c1f6172e-f3d9-4756-9f02-cb212f934fcd` | INVESTMENT |
 | Binance (spot) | `cada06d0-d4cb-4a0e-b600-77bc589729a1` | EXCHANGE |
@@ -98,6 +101,8 @@ Default account (checking) = **Mercado Pago** `6882e83a-b4fb-4cd5-b364-e0cfa61a9
 | Account | ID | Type |
 |---|---|---|
 | Nubank Juridica | `22296070-8ef1-44e5-90b2-d7c92a87dba3` | CHECKING |
+| Mercado Pago Juridica | `1fc0cae2-3020-4f59-8e5f-ae2a69482f6b` | CHECKING |
+| Conta corrente de socio | `7fb941b2-fa56-47b0-b61a-13aac7ba438a` | CHECKING |
 | Nubank Juridica Cartão | `174c6a9c-1b68-4a76-88d3-7cae3f1cf069` | CREDIT_CARD |
 | Caixinha Nubank Juridica | `056a334a-bc51-4749-8668-34a14ca2adfc` | INVESTMENT |
 
@@ -305,6 +310,28 @@ Input dates are `YYYY-MM-DD`. `nextOccurrence` = when the next one falls (e.g. t
 - **Parsing with Python**: run it LOCALLY (after the `| python3 -c '...'`), with plain double quotes (do NOT escape); only the curl goes inside the `ssh "..."`.
 - Noisy SSH: `-o LogLevel=ERROR` plus `2>/dev/null` on the curl leaves just the JSON.
 - Mercado Pago interest (checking account) is posted as daily INCOME entries "rendimento da conta", category Rendimentos `ee4c3034-...`. Weekends sometimes have none.
+
+## Cartões fora do Open Finance (o que você NÃO consegue conferir)
+
+**Carrefour** e **DM Visa** não estão conectados. São os únicos lançamentos do
+sistema que dependem do que o Bruno diz, sem contraprova no banco. Para compra
+internacional neles, peça o **valor em reais do app**, nunca converta o dólar
+você mesmo: no Anthropic a estimativa errou 11% (517 estimado contra 572 cobrado).
+
+O **DM Visa recusou compra internacional** em 19/11/2026 (InterServer). O cartão
+aceita internacional — o site da DM confirma — então o suspeito é o **código de
+segurança dinâmico**, que a DM anuncia como recurso: o CVV impresso não vale em
+compra online, tem que gerar no app. Segunda hipótese: regra antifraude em cartão
+novo. Ele pagou pelo cartão virtual do Carrefour.
+
+## Saldo de cartão: qual número usar
+
+Decisão #1277 (16/11/2026). `GET /bank-accounts/{id}/credit-usage` devolve
+`outstanding` = **tudo comprometido**, parcelas futuras incluídas, que é o que o
+emissor reserva contra o limite. O **saldo** do cartão (`currentBalance` nas
+leituras de conta) é o que se deve **hoje**: faturas já emitidas, negativo.
+Os dois são legítimos e diferentes — não troque um pelo outro. Ver
+[[finances-saldo-cartao-derivado]].
 
 ## Segregação PF/PJ — regra fechada em 16/11/2026 (issue #1356)
 
