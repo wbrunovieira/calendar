@@ -34,10 +34,15 @@ func NewCardOutstanding(invoiceRepo invoice.Repository, txRepo transaction.Repos
 	return &CardOutstanding{invoiceRepo: invoiceRepo, txRepo: txRepo, now: time.Now}
 }
 
-// WithClock replaces the clock Apply reads. For tests that pin "today".
+// WithClock returns a copy that reads the given clock. For tests that pin
+// "today". A copy, so a caller cannot change the clock of an instance someone else
+// holds; nil keeps the wall clock instead of panicking inside Apply.
 func (c *CardOutstanding) WithClock(now func() time.Time) *CardOutstanding {
-	c.now = now
-	return c
+	pinned := *c
+	if now != nil {
+		pinned.now = now
+	}
+	return &pinned
 }
 
 // Apply rewrites the balance of every credit card in the slice with the derived
