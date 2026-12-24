@@ -21,6 +21,8 @@ function ConnectedToast({
     if (searchParams.get('connected') === 'true') {
       onToast('Google Calendar conectado com sucesso!');
       onRefresh();
+    } else if (searchParams.get('connected') === 'false') {
+      onToast('Conexão com o Google Calendar cancelada.');
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);

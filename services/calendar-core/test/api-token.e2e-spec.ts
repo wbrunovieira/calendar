@@ -36,6 +36,22 @@ describe('API token auth (e2e)', () => {
     it('blocks a protected route with no token (401)', () =>
       request(app.getHttpServer()).get('/events').expect(401));
 
+    it('keeps starting the Google connection behind the token (401)', () =>
+      request(app.getHttpServer()).get('/google-calendar/auth/connect?calendarId=c1').expect(401));
+
+    it('lets the Google callback past the token guard but rejects a forged state (400)', async () => {
+      const previous = process.env.GOOGLE_CLIENT_SECRET;
+      process.env.GOOGLE_CLIENT_SECRET = 'e2e-client-secret';
+      try {
+        await request(app.getHttpServer())
+          .get('/google-calendar/auth/callback?code=x&state=c1.forged')
+          .expect(400);
+      } finally {
+        if (previous === undefined) delete process.env.GOOGLE_CLIENT_SECRET;
+        else process.env.GOOGLE_CLIENT_SECRET = previous;
+      }
+    });
+
     it('allows a protected route with the correct Bearer token', () =>
       request(app.getHttpServer())
         .get('/events')

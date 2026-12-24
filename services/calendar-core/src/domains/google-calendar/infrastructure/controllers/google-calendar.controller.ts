@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Controller,
   Get,
   Post,
@@ -9,6 +10,8 @@ import {
   HttpCode,
   HttpStatus,
 } from '@nestjs/common';
+import { Public } from '../../../../common/auth/public.decorator';
+import { createOAuthState, verifyOAuthState } from '../services/oauth-state';
 import { GoogleOAuthService } from '../services/google-oauth.service';
 import { ConnectGoogleCalendarUseCase } from '../../application/use-cases/connect-google-calendar.use-case';
 import { DisconnectGoogleCalendarUseCase } from '../../application/use-cases/disconnect-google-calendar.use-case';
@@ -26,18 +29,28 @@ export class GoogleCalendarController {
   @Get('auth/connect')
   @Redirect()
   connect(@Query('calendarId') calendarId: string) {
-    const url = this.googleOAuthService.getAuthorizationUrl(calendarId);
+    if (!calendarId) throw new BadRequestException('calendarId is required');
+    const state = createOAuthState(calendarId, process.env.GOOGLE_CLIENT_SECRET ?? '');
+    const url = this.googleOAuthService.getAuthorizationUrl(state);
     return { url };
   }
 
+  // Google redirects the browser here, so no API token can come along; the signed state stands in.
+  @Public()
   @Get('auth/callback')
   @Redirect()
   async callback(
-    @Query('code') code: string,
-    @Query('state') calendarId: string,
+    @Query('code') code: string | undefined,
+    @Query('state') state: string,
   ) {
-    await this.connectGoogleCalendar.execute(code, calendarId);
+    const calendarId = verifyOAuthState(state, process.env.GOOGLE_CLIENT_SECRET ?? '');
+    if (!calendarId) throw new BadRequestException('Invalid or expired OAuth state');
+
     const frontendUrl = process.env.GOOGLE_FRONTEND_REDIRECT_URI || 'http://localhost:3000/settings/integrations';
+    // Google omits the code when the user declines consent.
+    if (!code) return { url: `${frontendUrl}?connected=false` };
+
+    await this.connectGoogleCalendar.execute(code, calendarId);
     return { url: `${frontendUrl}?connected=true` };
   }
 

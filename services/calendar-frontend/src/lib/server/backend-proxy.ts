@@ -44,6 +44,16 @@ function isSafePath(path: string[]): boolean {
   return path.length > 0 && path.every((s) => s !== '' && s !== '.' && s !== '..' && !s.includes('/'));
 }
 
+/**
+ * Redirects are not passed on, with one exception: starting the Google connection is a page
+ * navigation whose answer is Google's consent page. The destination is pinned so this can't
+ * become an open redirect.
+ */
+function consentRedirect(path: string[], location: string | null): string | null {
+  if (path.join('/') !== 'google-calendar/auth/connect') return null;
+  return location?.startsWith('https://accounts.google.com/') ? location : null;
+}
+
 export async function proxyToBackend(
   req: Request,
   path: string[],
@@ -105,6 +115,9 @@ export async function proxyToBackend(
     const value = upstream.headers.get(name);
     if (value) responseHeaders.set(name, value);
   }
+
+  const location = consentRedirect(path, upstream.headers.get('location'));
+  if (location) responseHeaders.set('location', location);
 
   const noBody = upstream.status === 204 || upstream.status === 304 || req.method === 'HEAD';
   return new Response(noBody ? null : await upstream.arrayBuffer(), {
