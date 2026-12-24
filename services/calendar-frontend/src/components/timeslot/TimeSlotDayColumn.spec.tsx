@@ -63,7 +63,7 @@ describe('TimeSlotDayColumn all-day events', () => {
   });
 
   it('keeps timed events in the grid, at full width beside an all-day event', () => {
-    const { container } = renderColumn([makeEvent('trip', '00:00'), makeEvent('gym', '07:00', '08:00')], 1);
+    const { container } = renderColumn([makeEvent('trip', '00:00'), makeEvent('gym', '00:30', '08:00')], 1);
     const card = container.querySelector<HTMLElement>('[data-event-id="gym"]')!;
     expect(screen.getByTestId('all-day-row')).not.toContainElement(card);
     expect(card.style.width).toBe('100%');

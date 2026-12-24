@@ -13,6 +13,7 @@ interface AllDayRowProps {
 
 export function AllDayRow({ rows, children }: AllDayRowProps) {
   if (rows === 0) return null;
+  // Without flex-shrink-0 the tall grid below squeezes this row to 0px (jsdom can't show that).
   return (
     <div
       data-testid="all-day-row"
