@@ -34,6 +34,8 @@ services:
       # Shared API token. Empty → API stays open (safe rollout). Set it to enforce auth on every
       # route except the health check. The frontends receive the same value as a build arg.
       - API_TOKEN=${API_TOKEN:-}
+      # true = refuse to run open when the token/login is missing (set once Authelia is gone).
+      - AUTH_REQUIRED=${AUTH_REQUIRED:-false}
     depends_on:
       postgres:
         condition: service_healthy
@@ -56,13 +58,26 @@ services:
     env_file:
       - ./services/calendar-finances/.env
     environment:
+      # Sem isto o container roda em UTC e o dia do servidor vira
+      # 'amanha' as 21h BRT: lancamento datado de hoje passa a contar como
+      # historico e pula a validacao de saldo e de limite.
+      - TZ=America/Sao_Paulo
       - PORT=3335
       - DATABASE_URL=postgres://${DB_USER:-calendar}:${DB_PASSWORD}@postgres:5432/${DB_NAME:-calendar_db}?sslmode=disable
+      - FINANCE_BUSINESS_PROFILE_ID=${FINANCE_BUSINESS_PROFILE_ID:-}
+      - CRM_SYNC_WEBHOOK_SECRET=${CRM_SYNC_WEBHOOK_SECRET:-}
     depends_on:
       postgres:
         condition: service_healthy
+    # crm-finance-bridge carries ONE thing: the CRM calling POST /contracts/sync.
+    # It exists instead of putting the CRM backend on calendar-network because that
+    # network holds 13 containers — calendar-postgres with the whole ledger, the
+    # three Langfuse datastores, and Authelia, the auth server. Joining it would
+    # grant reach to all of them to use one HTTP port. Do not "simplify" this back
+    # into calendar-network.
     networks:
       - calendar-network
+      - crm-finance-bridge
     restart: unless-stopped
     deploy:
       resources:
@@ -79,6 +94,10 @@ services:
       - "127.0.0.1:3336:3336"
     environment:
       - PORT=3336
+      # Blank = API open (behind Authelia, as before). Set it to enforce a Bearer token.
+      - API_TOKEN=${HEALTH_API_TOKEN:-}
+      # true = refuse to run open when the token/login is missing (set once Authelia is gone).
+      - AUTH_REQUIRED=${AUTH_REQUIRED:-false}
       - DATABASE_URL=postgres://${DB_USER:-calendar}:${DB_PASSWORD}@postgres:5432/${DB_NAME:-calendar_db}?sslmode=disable
     depends_on:
       postgres:
@@ -101,6 +120,12 @@ services:
       - "127.0.0.1:3337:3337"
     environment:
       - PORT=3337
+      # Blank = open (as before). Set to require a Bearer token on every route but /health.
+      - AGENTS_API_TOKEN=${AGENTS_API_TOKEN:-}
+      # true = refuse to run open when the token/login is missing (set once Authelia is gone).
+      - AUTH_REQUIRED=${AUTH_REQUIRED:-false}
+      # Sent to calendar-finances once it enforces a token.
+      - FINANCES_API_TOKEN=${FINANCES_API_TOKEN:-}
       - LANGFUSE_PUBLIC_KEY=${LANGFUSE_PUBLIC_KEY}
       - LANGFUSE_SECRET_KEY=${LANGFUSE_SECRET_KEY}
       - LANGFUSE_HOST=http://langfuse-web:3000
@@ -157,9 +182,6 @@ services:
     build:
       context: ./services/calendar-frontend
       dockerfile: Dockerfile
-      args:
-        NEXT_PUBLIC_API_URL: https://calendar-api.wbdigitalsolutions.com
-        NEXT_PUBLIC_API_TOKEN: ${API_TOKEN:-}
     container_name: calendar-frontend
     logging: *default-logging
     ports:
@@ -167,6 +189,17 @@ services:
     environment:
       - NODE_ENV=production
       - TZ=America/Sao_Paulo
+      # Server-side proxy target and token (runtime, never inlined into the browser bundle).
+      - CALENDAR_API_URL=http://calendar-core:3334
+      - CALENDAR_API_TOKEN=${API_TOKEN:-}
+      # Own login (password + TOTP). Blank AUTH_SESSION_SECRET = login off (Authelia still in front).
+      # Generate with `npm run auth:setup` in services/calendar-frontend.
+      - AUTH_SESSION_SECRET=${AUTH_SESSION_SECRET:-}
+      - AUTH_PASSWORD_HASH=${AUTH_PASSWORD_HASH:-}
+      - AUTH_TOTP_SECRET=${AUTH_TOTP_SECRET:-}
+      - AUTH_SESSION_DAYS=${AUTH_SESSION_DAYS:-30}
+      # true = refuse to run open when the token/login is missing (set once Authelia is gone).
+      - AUTH_REQUIRED=${AUTH_REQUIRED:-false}
     depends_on:
       - calendar-core
     networks:
@@ -185,6 +218,7 @@ services:
         NEXT_PUBLIC_API_URL: https://calendar-finances.wbdigitalsolutions.com/api/v1
         NEXT_PUBLIC_CALENDAR_API_URL: https://calendar-api.wbdigitalsolutions.com
         NEXT_PUBLIC_CALENDAR_API_TOKEN: ${API_TOKEN:-}
+        NEXT_PUBLIC_AUTH_URL: https://auth.wbdigitalsolutions.com
     container_name: finances-frontend
     logging: *default-logging
     ports:
@@ -208,10 +242,6 @@ services:
     build:
       context: ./services/health-frontend
       dockerfile: Dockerfile
-      args:
-        NEXT_PUBLIC_API_URL: https://calendar-health.wbdigitalsolutions.com/api/v1
-        NEXT_PUBLIC_CALENDAR_API_URL: https://calendar-api.wbdigitalsolutions.com
-        NEXT_PUBLIC_CALENDAR_API_TOKEN: ${API_TOKEN:-}
     container_name: health-frontend
     logging: *default-logging
     ports:
@@ -219,8 +249,22 @@ services:
     environment:
       - NODE_ENV=production
       - TZ=America/Sao_Paulo
+      # Server-side proxy targets and tokens (runtime, never inlined into the browser bundle).
+      - HEALTH_API_URL=http://calendar-health:3336/api/v1
+      - HEALTH_API_TOKEN=${HEALTH_API_TOKEN:-}
+      - CALENDAR_API_URL=http://calendar-core:3334
+      - CALENDAR_API_TOKEN=${API_TOKEN:-}
+      # Same login as calendar-frontend (one password, one authenticator entry); the cookie is
+      # host-only, so each app still has its own session.
+      - AUTH_SESSION_SECRET=${AUTH_SESSION_SECRET:-}
+      - AUTH_PASSWORD_HASH=${AUTH_PASSWORD_HASH:-}
+      - AUTH_TOTP_SECRET=${AUTH_TOTP_SECRET:-}
+      - AUTH_SESSION_DAYS=${AUTH_SESSION_DAYS:-30}
+      # true = refuse to run open when the token/login is missing (set once Authelia is gone).
+      - AUTH_REQUIRED=${AUTH_REQUIRED:-false}
     depends_on:
       - calendar-health
+      - calendar-core
     networks:
       - calendar-network
     restart: unless-stopped
@@ -394,6 +438,9 @@ services:
       DATABASE_URL: postgresql://${LANGFUSE_POSTGRES_USER:-langfuse}:${LANGFUSE_POSTGRES_PASSWORD}@langfuse-postgres:5432/${LANGFUSE_POSTGRES_DB:-langfuse_db}
       NEXTAUTH_URL: https://calendar-langfuse.wbdigitalsolutions.com
       NEXTAUTH_SECRET: ${LANGFUSE_NEXTAUTH_SECRET}
+      # Only the existing account. Without Authelia in front, open sign-up would let anyone in
+      # to read the agents' traces.
+      AUTH_DISABLE_SIGNUP: "true"
       SALT: ${LANGFUSE_SALT}
       ENCRYPTION_KEY: ${LANGFUSE_ENCRYPTION_KEY}
       CLICKHOUSE_URL: http://langfuse-clickhouse:8123
@@ -514,3 +561,8 @@ volumes:
 networks:
   calendar-network:
     driver: bridge
+  # Created once on the host: docker network create crm-finance-bridge
+  # external, so a compose that runs before it exists fails loudly rather than
+  # silently building a second, unconnected network of the same name.
+  crm-finance-bridge:
+    external: true

@@ -11,6 +11,33 @@ import (
 type RecurringTransactionHandlers struct {
 	service   *usecases.RecurringTransactionsService
 	processUC *usecases.ProcessRecurringTransactionsUseCase
+	pendingUC *usecases.ListPendingRecurringsUseCase
+}
+
+// SetPendingUseCase wires the pending-obligations query after construction, following
+// how the other cross-cutting queries are attached in main.go.
+func (h *RecurringTransactionHandlers) SetPendingUseCase(uc *usecases.ListPendingRecurringsUseCase) {
+	h.pendingUC = uc
+}
+
+// Pending handles GET /api/v1/recurring-transactions/pending
+func (h *RecurringTransactionHandlers) Pending(w http.ResponseWriter, r *http.Request) {
+	if h.pendingUC == nil {
+		http.Error(w, "pending recurrings not available", http.StatusNotImplemented)
+		return
+	}
+
+	out, err := h.pendingUC.Execute(usecases.ListPendingRecurringsInput{
+		ProfileID: r.URL.Query().Get("profileId"),
+		Reference: r.URL.Query().Get("reference"),
+	})
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]interface{}{"data": out})
 }
 
 func NewRecurringTransactionHandlers(
@@ -130,7 +157,19 @@ func (h *RecurringTransactionHandlers) Process(w http.ResponseWriter, r *http.Re
 	respondJSON(w, map[string]any{"data": result})
 }
 
+// respondJSON writes a 200 with a JSON body — or a 500, if the body cannot be
+// built.
+//
+// It marshals FIRST on purpose. Streaming the encoder straight to the
+// ResponseWriter commits a 200 before knowing the payload is encodable, and a
+// failure then leaves a 200 with an empty body: the health-check cron reads
+// status codes, so that is a silent green light over nothing.
 func respondJSON(w http.ResponseWriter, payload any) {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		http.Error(w, "could not encode the response: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(payload)
+	_, _ = w.Write(body)
 }

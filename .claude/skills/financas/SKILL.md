@@ -61,6 +61,7 @@ This is a financial system: **the balance must represent STRICTLY the sum/subtra
 - **Hunt the fix down in the transactions, TOGETHER with the user** — work out which entry is missing/wrong, show the difference, and only post/correct the transaction after confirming with them.
 - E.g.: system 931.78 vs bank 933.74 → difference +1.96 = unposted interest → post the interest (INCOME), don't touch the balance.
 - The balance recalc (`/bank-accounts/{id}/recalculate-balance`) only **recomputes from the transactions** — use it to fix a derived balance, never to force a value.
+- **It refuses accounts priced by quotas** (stocks, FIIs, crypto): their balance is `quotas × quote`, owned by the price sync, and recomputing it from transactions would wipe the position's market value. The response says so — `"skipped": true` with a `reason`. An unchanged balance there is **not** a confirmation that the balance is right; check `skipped` before concluding anything during a reconciliation.
 
 ## Access / auth
 - **Internal API, no token**, on the VPS. Reach it over SSH:
@@ -179,6 +180,106 @@ The POST returns only the source transaction (with `linkedTransactionId` pointin
 ## Editing a transaction (PUT /transactions/{id})
 `PUT /transactions/{id}` is a **FULL REPLACE** — omitted fields are **zeroed/wiped** (including `categoryId` and `notes`). To change only the amount: GET the current object and **resend every field that is set** (`bankAccountId, categoryId, type, status, amount, currency, description, occurredOn`), changing only `amount`. Keep `bankAccountId` and `occurredOn` unchanged so the invoice link is not recomputed. The invoice total is derived on read (recalculated from the sum of its transactions), so it reflects the change on the next GET by itself.
 
+## Selling a quota position — FII / stocks (POST /bank-accounts/{id}/sell)
+A quota-based position (FII, stock, fund — an INVESTMENT account with `numberOfQuotas`) is sold through a **dedicated route**, not a manual transaction. `{id}` is the **position account** (e.g. SNAG11), NOT the broker cash account.
+```bash
+# sell all 120 SNAG11 quotas at R$9.84 (2026-07-30)
+ssh -i ~/.ssh/id_rsa root@45.90.123.190 "curl -s -X POST \
+  http://127.0.0.1:3335/api/v1/bank-accounts/<POSITION_ID>/sell \
+  -H 'Content-Type: application/json' \
+  -d '{\"quantity\":120,\"unitPrice\":9.84,\"occurredOn\":\"2026-07-30\"}'"
+```
+What it does, in one call:
+- reduces the position's `numberOfQuotas` (a **full sell zeroes it** and closes the position); the remainder is re-marked at the current quota price;
+- **credits the linked cash account** (`LinkedAccountID` — the broker cash, e.g. Clear) with `proceeds = quantity × unitPrice`, as a **CONFIRMED TRANSFER** transaction (position → cash), described `Venda <TICKER> - <N> cotas @ R$<preco>`. So it stays out of income/expense reports.
+- returns `{ data: { account, transaction } }`.
+
+Errors: unknown account → **404**; oversell / no quotas / not linked / bad input → **400**.
+
+**The money stops at the broker cash account.** Getting it to a bank is a **separate** same-profile `TRANSFER` (e.g. Clear → Mercado Pago), which you register/confirm yourself — the sell route does not touch the bank.
+
+⚠️ **Tax is NOT computed** — the model stores no average cost, so this route can't figure realized profit/DARF. FII/FIAGRO capital gains are **20% via DARF (código 6015)**, no R$20k exemption; compute it by hand from the broker's average price and the sale price.
+
+## "Is everything right?" — ask the system, not yourself
+
+```bash
+curl -s ".../health/invariants"     # {"ok": true/false, ...}
+```
+`ok: true` means every derived number agrees with the transactions behind it. When it
+is false, the payload names the drift with both figures. Five categories:
+
+| category | what it means |
+|---|---|
+| `accountDrifts` | stored balance ≠ sum of transactions |
+| `invoiceDrifts` | a bill's stored total ≠ the lines linked to it |
+| `cycleDrifts` | two cycles overlap, or a day belongs to no bill (a purchase there is orphaned) |
+| `installmentDrifts` | a plan with a part missing or duplicated |
+| `paymentDrifts` | a bill records more paid than it is worth |
+
+**A drift carrying a `note` is expected and does NOT set `ok: false`.** Three notes
+exist, all real: a position priced by quotas tracks market quotes rather than
+transactions; a credit card's stored balance is a snapshot of the last invoice
+payment; and an issuer rounds its own "total a pagar", so a cent or two cannot be
+reproduced by summing the lines. **Do not chase a noted drift** — an alarm nobody can
+clear is an alarm everybody learns to ignore.
+
+Repair routes, in the order they are usually needed:
+```bash
+# a card's cycles do not tile its timeline (gaps/overlaps)
+curl -s ".../bank-accounts/{cardId}/invoice-cycles/plan"                     # GET, dry
+curl -s -X POST ".../bank-accounts/{cardId}/invoice-cycles/apply?referenceDate=2026-01-01&referenceDate=2026-02-01"
+# charges on the card that belong to no bill
+curl -s -X POST ".../bank-accounts/{cardId}/invoice-cycles/reattach"         # DRY RUN by default
+```
+
+## Invoice payments: one payment = ONE row
+
+The canonical shape, and the one 24 of 31 real payments use:
+
+> a **`TRANSFER` on the account that paid**, with `destinationAccountId` = the card
+> and `paidInvoiceId` = the bill.
+
+That single row debits the account, credits the card (the balance query credits a
+TRANSFER's destination) and tells the bill how much was settled — and stays out of
+income/expense, which is why `POST /invoices/{id}/pay` creates it instead of an
+EXPENSE+INCOME pair (a pair "polluted the monthly cashflow everywhere").
+
+**Two rows for one event is how a card gets credited twice.** One row cannot. A credit
+ON the card (`INCOME` + `paidInvoiceId`) is the shape for a payment made from an
+account the system does not know — **never alongside the funding leg**.
+
+```bash
+# record that a row SETTLES a bill (accepts the funding leg OR a card-side credit)
+curl -s -X POST ".../transactions/{id}/paid-invoice" -d '{"invoiceId":"<INV>"}'   # 204
+curl -s -X POST ".../transactions/{id}/paid-invoice" -d '{"invoiceId":null}'      # undo
+```
+It **refuses with 400 and both numbers** when the bill's stored total disagrees with
+its own lines, when the bill would read more paid than it is worth, when the other
+half of the same payment already settles it, when it would *reduce* what the bill
+records as paid, when the cycle is still OPEN, or when the payment is not CONFIRMED.
+**Treat a refusal as a diagnosis, never as something to force.** The usual cure:
+
+```bash
+curl -s -X POST ".../invoices/{id}/recalculate"        # total := sum of its LINES
+curl -s -X POST ".../invoices/{id}/restate-payments"   # paid  := sum of its PAYMENTS
+```
+The two are deliberately separate — conflating them is how a recalculation started
+erasing payment records. `restate-payments` is the only way to clear a `paidAmount`
+written by `Pay()` with no transaction behind it, and lowering it has to be that
+explicit act rather than a side effect of linking.
+
+`PUT /invoices/{id}` accepts a new **`dueDate`** on a settled bill (the bank shifts
+due dates to business days, so several were 1–4 days off); `openingDate`/`closingDate`
+are still refused there, because they decide which charges belong to the bill.
+
+### A third category that is neither a payment nor a purchase
+Nubank's financing bookkeeping. `Credito de parcelamento` and `Encerramento de divida`
+**settle** a bill without cash and come back as instalments on later bills — mark them
+as the payment of the bill they settle. But `Credito de atraso` (credit) pairs with
+`Saldo em atraso` (debit) of the same amount and **nets to zero**: both are lines,
+leave them alone. Two of those pairs looked exactly like duplicate credits and were
+nearly reversed.
+
 ## Recurrences
 Model: a recurrence uses an **RRULE** + dates, not `dayOfMonth`. Actual fields: `recurrenceRule` (e.g. `FREQ=MONTHLY;BYMONTHDAY=13`), `startOn`, `nextOccurrence`, `amount`, `status` (ACTIVE/PAUSED/CANCELLED).
 ```bash
@@ -205,9 +306,69 @@ Input dates are `YYYY-MM-DD`. `nextOccurrence` = when the next one falls (e.g. t
 - Noisy SSH: `-o LogLevel=ERROR` plus `2>/dev/null` on the curl leaves just the JSON.
 - Mercado Pago interest (checking account) is posted as daily INCOME entries "rendimento da conta", category Rendimentos `ee4c3034-...`. Weekends sometimes have none.
 
+## Segregação PF/PJ — regra fechada em 16/11/2026 (issue #1356)
+
+Origem: parecer de contador sênior, que classificou isto como **"o risco MAIS SÉRIO
+aqui, maior que qualquer decisão técnica"** — confusão patrimonial expõe
+desconsideração da personalidade jurídica e questionamento de distribuição de lucros.
+
+**Dinheiro do sócio entrando na empresa é MÚTUO**, não "aporte" genérico. Categoria
+`Mutuo de socio (recebido)` (`471dcf49-1cec-47de-8f18-d1c199acdb5d`, INCOME, WB). É
+passivo: a empresa deve de volta, e devolver **não** é distribuição de lucro.
+Decidido pelo Bruno em 16/11/2026. Os 8 lançamentos históricos (R$ 5.180,58) já
+foram reclassificados.
+
+**Despesa da empresa paga no cartão/conta PESSOAL passa SEMPRE pela conta corrente
+de sócio** (`7fb941b2-fa56-47b0-b61a-13aac7ba438a`, WB). Dois lançamentos:
+1. pessoal: EXPENSE na conta/cartão que pagou, categoria `Empréstimos`
+   (`d359a66d-ef40-430a-b8d8-89ae9bfcfb80`);
+2. WB: INCOME `Mutuo de socio (recebido)` na conta corrente de sócio + EXPENSE da
+   natureza real (ex. `Servidores/Hosting`) na mesma conta — líquido zero nela, e o
+   custo aparece no resultado da empresa.
+
+**NUNCA inventar uma conta bancária** para representar isso. O erro antigo foi criar
+uma "Mercado Pago WB" que não existia; a conta corrente de sócio é o lugar certo.
+
+**Não reescrever histórico para arrumar tipificação.** Há checkpoints de fechamento
+mensal (`finance.balance_checkpoints`, 227 em 16/11/2026, meses fechados de maio a
+outubro). Trocar **categoria** via `PUT /transactions/{id}` não move saldo e é
+seguro — conferido lançamento a lançamento. Transformar INCOME em TRANSFER, não:
+isso reescreveria mês fechado.
+
+**Limite conhecido:** a conta corrente de sócio **não carrega o saldo vivo** que o
+contador pediu, porque o dinheiro entrou de verdade no Nubank Jurídica e o sistema
+não tem partida dobrada. O valor devido ao Bruno é medido somando a categoria
+mútuo. Saldo vivo de verdade depende da refundação do razão (#1288/#1350).
+
 ## Rules (project memory)
 - **Writes only via the API** (it recalculates balance/invoice). Direct SQL: reads or category labels only.
 - **Confirm the category with the user** before posting anything new.
 - **Never adjust an entry just to "match" a balance** — hunt down the missing entry.
 - Credit-card invoice payment: **`POST /invoices/{id}/pay`** (POST, not PUT) already creates the debit (don't post it manually). Body: `{"paidAmount":769.51,"paidAt":"2026-07-05"}` (`paidAt` = `YYYY-MM-DD`). It debits the **account linked to the card** (`linkedAccountId`), so no account needs to be passed. Check it first: `GET /bank-accounts/{cardId}` → `linkedAccountId`. Find the invoice with `GET /invoices?bankAccountId=<cardId>` (the one to pay is the CLOSED one with the month's `dueDate`). `paidAmount` = the amount the bank actually charged.
+- **Fatura parcelada pelo banco ≠ fatura paga.** Quando o banco converte a dívida
+  em parcelas ele posta um crédito ("Crédito por parcelamento da fatura") que zera
+  o saldo e cobra o mesmo dinheiro de novo nos ciclos seguintes. **Ninguém pagou
+  nada** — registrar como pagamento debita uma conta de onde nada saiu.
+  ⚠️ **`/invoices/{id}/pay` NÃO te protege disso.** Ele não tem teto nenhum:
+  `inv.Pay` só recusa valor ≤ 0. Numa fatura CLOSED — exatamente o estado em que
+  você está ao registrar uma conversão — ele aceita, marca a fatura como paga e
+  **cria um TRANSFER de verdade saindo da `linkedAccountId`**: dinheiro que nunca
+  se moveu, contra uma conta que bate ao centavo com o banco.
+  Quem tem teto é `/transactions/{id}/paid-invoice`, e esse recusa a conversão
+  por limitar ao valor de UMA fatura — enquanto a conversão limpa vários ciclos.
+  Use **`POST /invoices/refinance`** com `{"transactionId": "<id do crédito>",
+  "invoiceIds": ["<fatura>", ...]}`. Ele valida que o crédito é CONFIRMED e INCOME
+  no cartão, que as faturas são daquele cartão, e que a soma do que elas devem
+  (incluindo o que esse mesmo crédito já converteu antes) **cabe no crédito**.
+  Devolve 204. A fatura vira `REFINANCED`, `amountRemaining` zera, o pagamento
+  parcial em dinheiro que houver é preservado, e o crédito deixa de ser linha do
+  ciclo em que caiu. **Recusa** se o total da fatura não bater com as linhas dela,
+  se a fatura for o próprio ciclo onde o crédito caiu, ou se a soma do que as
+  faturas devem passar do crédito.
+  Se depois disso cair compra nesse ciclo (lançamento retroativo), ela **não vira
+  dívida** — aparece como deriva no `/health/invariants` com o aviso
+  "charges landed on this bill after it was converted"; o caminho é dar release,
+  resolver, e converter de novo se for o caso.
+  Errou? **`POST /invoices/{id}/release-refinancing`** desfaz e devolve a dívida.
+
 - Reconciliation: compare against the bank statement; when reconciling, Bruno's BRL accounts live at Mercado Pago/Nubank.

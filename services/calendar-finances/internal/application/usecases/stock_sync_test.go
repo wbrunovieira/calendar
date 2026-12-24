@@ -35,10 +35,10 @@ func (m *mockAccountRepo) Update(account *bankaccount.BankAccount) error {
 	return nil
 }
 
-func (m *mockAccountRepo) Create(account *bankaccount.BankAccount) error             { return nil }
-func (m *mockAccountRepo) GetByID(id string) (*bankaccount.BankAccount, error)       { return nil, nil }
-func (m *mockAccountRepo) Delete(id string) error                                    { return nil }
-func (m *mockAccountRepo) Reorder(profileID string, ids []string) error              { return nil }
+func (m *mockAccountRepo) Create(account *bankaccount.BankAccount) error        { return nil }
+func (m *mockAccountRepo) GetByID(id string) (*bankaccount.BankAccount, error)  { return nil, nil }
+func (m *mockAccountRepo) Delete(id string) error                               { return nil }
+func (m *mockAccountRepo) Reorder(profileID string, ids []string) error         { return nil }
 func (m *mockAccountRepo) FindByID(id string) (*bankaccount.BankAccount, error) { return nil, nil }
 func (m *mockAccountRepo) FindAll() ([]*bankaccount.BankAccount, error)         { return nil, nil }
 func (m *mockAccountRepo) UpdateDisplayOrders(updates []bankaccount.DisplayOrderUpdate) error {
@@ -215,4 +215,9 @@ func TestDetectTicker_FromAccountName(t *testing.T) {
 			}
 		})
 	}
+}
+
+// No mapping means nothing, never a guess — the same answer the real repository gives.
+func (m *mockAccountRepo) FindByProviderAccountID(string) (*bankaccount.BankAccount, error) {
+	return nil, nil
 }

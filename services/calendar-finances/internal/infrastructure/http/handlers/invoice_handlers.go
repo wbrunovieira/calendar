@@ -2,11 +2,14 @@ package handlers
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/brunovieira/calendar-finances/internal/application/usecases"
 	"github.com/brunovieira/calendar-finances/internal/domain/invoice"
+	"github.com/brunovieira/calendar-finances/internal/domain/transaction"
 	"github.com/gorilla/mux"
 )
 
@@ -26,6 +29,15 @@ type InvoiceHandlers struct {
 	recalculateUC *usecases.RecalculateInvoiceAmountUseCase
 	updateUC      *usecases.UpdateInvoiceUseCase
 	autoCloseUC   *usecases.AutoCloseInvoicesUseCase
+	// refinanceUC is attached after construction, following how the other
+	// cross-cutting collaborators are wired. A nil one fails CLOSED below rather
+	// than silently answering 200 to a request that recorded nothing.
+	refinanceUC *usecases.RefinanceInvoiceUseCase
+}
+
+// SetRefinanceUseCase wires debt conversion.
+func (h *InvoiceHandlers) SetRefinanceUseCase(uc *usecases.RefinanceInvoiceUseCase) {
+	h.refinanceUC = uc
 }
 
 func NewInvoiceHandlers(
@@ -128,6 +140,9 @@ func (h *InvoiceHandlers) Create(w http.ResponseWriter, r *http.Request) {
 		if err == usecases.ErrBankAccountNotFound {
 			status = http.StatusNotFound
 		}
+		if errors.Is(err, usecases.ErrInvoiceReferenceConflict) {
+			status = http.StatusConflict
+		}
 		http.Error(w, err.Error(), status)
 		return
 	}
@@ -167,6 +182,9 @@ func (h *InvoiceHandlers) Pay(w http.ResponseWriter, r *http.Request) {
 	invoice, err := h.payUC.Execute(input)
 	if err != nil {
 		status := http.StatusBadRequest
+		if errors.Is(err, usecases.ErrInvoiceTotalUnavailable) {
+			status = http.StatusInternalServerError
+		}
 		if err == usecases.ErrInvoiceNotFound {
 			status = http.StatusNotFound
 		}
@@ -236,4 +254,104 @@ func (h *InvoiceHandlers) Recalculate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	respondJSON(w, map[string]any{"data": invoice})
+}
+
+// RestatePayments handles POST /api/v1/invoices/{id}/restate-payments.
+//
+// It brings a bill's PAID amount back in line with the payment entries that still
+// name it, which is the only way to clear an amount recorded by Pay() with no
+// transaction behind it. Production carries several: a bill records 1.000,82 paid
+// where the statement shows 940,92, and linking the real payment is refused for
+// lowering the figure -- correctly, because the drop has to be a deliberate act and
+// not a side effect. This is that act.
+//
+// It is separate from Recalculate on purpose: that one derives the bill's TOTAL from
+// its lines, this one derives what it was PAID from its payments. Conflating them is
+// how a recalculation started erasing payment records.
+func (h *InvoiceHandlers) RestatePayments(w http.ResponseWriter, r *http.Request) {
+	id := mux.Vars(r)["id"]
+
+	inv, err := h.recalculateUC.RestatePayments(id)
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, usecases.ErrInvoiceNotFound) {
+			status = http.StatusNotFound
+		}
+		http.Error(w, err.Error(), status)
+		return
+	}
+
+	respondJSON(w, map[string]any{"data": inv})
+}
+
+// Refinance records that a card credit settled one or more bills by converting
+// their debt into instalments.
+//
+// It is deliberately NOT /invoices/{id}/refinance: one conversion routinely
+// clears several cycles at once, and a per-bill route would make that two
+// requests that can half-succeed, which is the state the use case exists to
+// prevent.
+func (h *InvoiceHandlers) Refinance(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		TransactionID string   `json:"transactionId"`
+		InvoiceIDs    []string `json:"invoiceIds"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		http.Error(w, "malformed json body", http.StatusBadRequest)
+		return
+	}
+	if h.refinanceUC == nil {
+		http.Error(w, "refinancing is not wired on this server", http.StatusInternalServerError)
+		return
+	}
+
+	if err := h.refinanceUC.Execute(strings.TrimSpace(body.TransactionID), body.InvoiceIDs); err != nil {
+		status, message := mapRefinanceError(err)
+		http.Error(w, message, status)
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// ReleaseRefinancing undoes the conversion of one bill.
+func (h *InvoiceHandlers) ReleaseRefinancing(w http.ResponseWriter, r *http.Request) {
+	id := mux.Vars(r)["id"]
+	if h.refinanceUC == nil {
+		http.Error(w, "refinancing is not wired on this server", http.StatusInternalServerError)
+		return
+	}
+
+	if err := h.refinanceUC.Release(id); err != nil {
+		status, message := mapRefinanceError(err)
+		http.Error(w, message, status)
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// mapRefinanceError answers 400 for a refusal the caller can act on, 404 for
+// something that is not there, and 500 with NO driver detail for anything else.
+//
+// The default is what matters. With 500 as the catch-all for a typo, callers
+// that retry on 5xx — n8n and the agents do — replay a request that will never
+// succeed; and a wrapped pq error says more about the database than the caller
+// should see. The sibling route learned this the hard way.
+func mapRefinanceError(err error) (int, string) {
+	switch {
+	case errors.Is(err, usecases.ErrConversionCreditNotFound),
+		errors.Is(err, usecases.ErrConversionBillNotFound),
+		errors.Is(err, usecases.ErrInvoiceNotFound),
+		errors.Is(err, transaction.ErrNotFound):
+		return http.StatusNotFound, err.Error()
+	case errors.Is(err, usecases.ErrPaymentRefused):
+		return http.StatusBadRequest, err.Error()
+	default:
+		// No sniffing of the error text. A driver message that happens to contain
+		// "not found" was coming back as a 404 carrying pq's own words; and the
+		// default says nothing about the database, because what the caller needs
+		// is a status it will not blindly retry.
+		return http.StatusInternalServerError, "could not record the debt conversion"
+	}
 }

@@ -55,7 +55,7 @@ func (m *mockTransactionRepo) GetByID(id string) (*transaction.Transaction, erro
 func (m *mockTransactionRepo) List(filter transaction.ListFilter) ([]*transaction.Transaction, error) {
 	return nil, nil
 }
-func (m *mockTransactionRepo) Update(tx *transaction.Transaction) error             { return nil }
+func (m *mockTransactionRepo) Update(tx *transaction.Transaction) error { return nil }
 func (m *mockTransactionRepo) UpdateStatus(id string, status transaction.Status, occurredOn time.Time, notes *string) error {
 	return nil
 }
@@ -63,7 +63,7 @@ func (m *mockTransactionRepo) Delete(id string) error { return nil }
 func (m *mockTransactionRepo) SumByCategories(profileID string, categoryIDs []string, from, to time.Time) (map[string]float64, error) {
 	return nil, nil
 }
-func (m *mockTransactionRepo) SumByInvoiceID(invoiceID string) (float64, error)                       { return 0, nil }
+func (m *mockTransactionRepo) SumByInvoiceID(invoiceID string) (float64, error) { return 0, nil }
 func (m *mockTransactionRepo) SumByInvoiceIDByStatus(invoiceID string, status transaction.Status) (float64, error) {
 	return 0, nil
 }
@@ -274,3 +274,31 @@ func TestDividendExternalID(t *testing.T) {
 		t.Errorf("expected %q, got %q", expected, id)
 	}
 }
+
+func (m *mockTransactionRepo) DeleteMany(ids []string) error {
+	for _, id := range ids {
+		if err := m.Delete(id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *mockTransactionRepo) ReverseMany(txns []*transaction.Transaction) error {
+	for _, t := range txns {
+		if err := m.Update(t); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// CancelStatus mirrors the real repository: a cancellation keeps its motive and its
+// actor. A fake that dropped them would let the use case pass while production
+// recorded nothing — which is exactly how the gap it covers went unnoticed.
+func (m *mockTransactionRepo) CancelStatus(txn *transaction.Transaction, occurredOn time.Time) error {
+	txn.OccurredOn = occurredOn
+	return nil
+}
+
+func (m *mockTransactionRepo) SumLivePaymentsByInvoiceID(string) (float64, error) { return 0, nil }

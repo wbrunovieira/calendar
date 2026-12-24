@@ -207,9 +207,9 @@ func TestBudgetSummaryWithSubcategories(t *testing.T) {
 	// Transactions are on child categories
 	txRepo := &fakeTxRepoForBudget{
 		sums: map[string]float64{
-			child1ID:     500,  // Supermercado
-			child2ID:     200,  // Restaurante
-			grandchildID: 100,  // iFood
+			child1ID:     500, // Supermercado
+			child2ID:     200, // Restaurante
+			grandchildID: 100, // iFood
 		},
 	}
 
@@ -313,3 +313,31 @@ func TestBudgetSummaryEmptyPeriod(t *testing.T) {
 		t.Fatalf("expected 0 summary items, got %d", len(summary))
 	}
 }
+
+func (r *fakeTxRepoForBudget) DeleteMany(ids []string) error {
+	for _, id := range ids {
+		if err := r.Delete(id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *fakeTxRepoForBudget) ReverseMany(txns []*transaction.Transaction) error {
+	for _, t := range txns {
+		if err := r.Update(t); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// CancelStatus mirrors the real repository: a cancellation keeps its motive and its
+// actor. A fake that dropped them would let the use case pass while production
+// recorded nothing — which is exactly how the gap it covers went unnoticed.
+func (f *fakeTxRepoForBudget) CancelStatus(txn *transaction.Transaction, occurredOn time.Time) error {
+	txn.OccurredOn = occurredOn
+	return nil
+}
+
+func (f *fakeTxRepoForBudget) SumLivePaymentsByInvoiceID(string) (float64, error) { return 0, nil }

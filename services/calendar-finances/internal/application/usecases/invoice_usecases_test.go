@@ -2,6 +2,7 @@ package usecases
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -165,7 +166,7 @@ func (f *fakeTransactionRepoWithInvoice) SumByInvoiceID(invoiceID string) (float
 	var total float64
 	for _, tx := range f.transactions {
 		if tx.InvoiceID != nil && *tx.InvoiceID == invoiceID && tx.Status != transaction.StatusCancelled {
-			total += tx.Amount
+			total += invoiceSigned(tx)
 		}
 	}
 	return total, nil
@@ -175,7 +176,7 @@ func (f *fakeTransactionRepoWithInvoice) SumByInvoiceIDByStatus(invoiceID string
 	var total float64
 	for _, tx := range f.transactions {
 		if tx.InvoiceID != nil && *tx.InvoiceID == invoiceID && tx.Status == status {
-			total += tx.Amount
+			total += invoiceSigned(tx)
 		}
 	}
 	return total, nil
@@ -281,7 +282,7 @@ func TestGetCurrentInvoice_ShouldReturnConfirmedAndPlannedAmounts(t *testing.T) 
 // Test: Transaction before closing day should go to current month's invoice
 func TestCreditCardTransaction_BeforeClosingDay_GoesToCurrentMonthInvoice(t *testing.T) {
 	f := newTestFixtures()
-	useCase := NewCreateTransactionUseCase(f.profileRepo, f.accountRepo, f.categoryRepo, f.txRepo, f.invoiceRepo, nil)
+	useCase := NewCreateTransactionUseCase(f.profileRepo, f.accountRepo, f.categoryRepo, f.txRepo, f.invoiceRepo, nil, nil)
 
 	// Card closes on day 9, transaction on day 5 should go to January invoice
 	confirmedStatus := "CONFIRMED"
@@ -331,7 +332,7 @@ func TestCreditCardTransaction_BeforeClosingDay_GoesToCurrentMonthInvoice(t *tes
 // Test: Transaction on closing day should go to next month's invoice
 func TestCreditCardTransaction_OnClosingDay_GoesToNextMonthInvoice(t *testing.T) {
 	f := newTestFixtures()
-	useCase := NewCreateTransactionUseCase(f.profileRepo, f.accountRepo, f.categoryRepo, f.txRepo, f.invoiceRepo, nil)
+	useCase := NewCreateTransactionUseCase(f.profileRepo, f.accountRepo, f.categoryRepo, f.txRepo, f.invoiceRepo, nil, nil)
 
 	confirmedStatus := "CONFIRMED"
 	input := CreateTransactionInput{
@@ -368,7 +369,7 @@ func TestCreditCardTransaction_OnClosingDay_GoesToNextMonthInvoice(t *testing.T)
 // Test: Transaction after closing day should go to next month's invoice
 func TestCreditCardTransaction_AfterClosingDay_GoesToNextMonthInvoice(t *testing.T) {
 	f := newTestFixtures()
-	useCase := NewCreateTransactionUseCase(f.profileRepo, f.accountRepo, f.categoryRepo, f.txRepo, f.invoiceRepo, nil)
+	useCase := NewCreateTransactionUseCase(f.profileRepo, f.accountRepo, f.categoryRepo, f.txRepo, f.invoiceRepo, nil, nil)
 
 	confirmedStatus := "CONFIRMED"
 	input := CreateTransactionInput{
@@ -405,7 +406,7 @@ func TestCreditCardTransaction_AfterClosingDay_GoesToNextMonthInvoice(t *testing
 // Test: Multiple transactions should accumulate in same invoice
 func TestCreditCardTransaction_MultipleTransactions_AccumulateInSameInvoice(t *testing.T) {
 	f := newTestFixtures()
-	useCase := NewCreateTransactionUseCase(f.profileRepo, f.accountRepo, f.categoryRepo, f.txRepo, f.invoiceRepo, nil)
+	useCase := NewCreateTransactionUseCase(f.profileRepo, f.accountRepo, f.categoryRepo, f.txRepo, f.invoiceRepo, nil, nil)
 
 	confirmedStatus := "CONFIRMED"
 
@@ -480,7 +481,7 @@ func TestCreditCardTransaction_MultipleTransactions_AccumulateInSameInvoice(t *t
 // Test: Transactions across closing day boundary should go to different invoices
 func TestCreditCardTransaction_AcrossClosingBoundary_DifferentInvoices(t *testing.T) {
 	f := newTestFixtures()
-	useCase := NewCreateTransactionUseCase(f.profileRepo, f.accountRepo, f.categoryRepo, f.txRepo, f.invoiceRepo, nil)
+	useCase := NewCreateTransactionUseCase(f.profileRepo, f.accountRepo, f.categoryRepo, f.txRepo, f.invoiceRepo, nil, nil)
 
 	confirmedStatus := "CONFIRMED"
 
@@ -555,7 +556,7 @@ func TestCreditCardTransaction_AcrossClosingBoundary_DifferentInvoices(t *testin
 // Test: Non-credit card transaction should not have invoice
 func TestCheckingAccountTransaction_NoInvoice(t *testing.T) {
 	f := newTestFixtures()
-	useCase := NewCreateTransactionUseCase(f.profileRepo, f.accountRepo, f.categoryRepo, f.txRepo, f.invoiceRepo, nil)
+	useCase := NewCreateTransactionUseCase(f.profileRepo, f.accountRepo, f.categoryRepo, f.txRepo, f.invoiceRepo, nil, nil)
 
 	confirmedStatus := "CONFIRMED"
 	input := CreateTransactionInput{
@@ -581,8 +582,18 @@ func TestCheckingAccountTransaction_NoInvoice(t *testing.T) {
 	}
 }
 
-// Test: Income transaction on credit card should not have invoice
-func TestCreditCardIncomeTransaction_NoInvoice(t *testing.T) {
+// A credit on a credit card DOES belong to the bill of its cycle.
+//
+// This test used to assert the opposite, with no reasoning beyond "income should not
+// affect invoice" — and its own example was an "Estorno", which is precisely the case
+// that must reduce the bill. It was an assumption written down, and production proved
+// it wrong: 13 credits across three cards, R$ 5.191,43, sat outside every invoice, so
+// each bill that had one read higher than the bank's forever. The March 2026 bill on
+// the Mercado Pago card said 2.023,46 against the bank's 1.883,53 for exactly this
+// reason.
+//
+// The scenario is kept identical on purpose, so the change of mind is legible.
+func TestCreditCardIncomeTransaction_JoinsTheInvoice(t *testing.T) {
 	f := newTestFixtures()
 
 	// Add income category
@@ -597,7 +608,7 @@ func TestCreditCardIncomeTransaction_NoInvoice(t *testing.T) {
 		UpdatedAt: time.Now(),
 	}
 
-	useCase := NewCreateTransactionUseCase(f.profileRepo, f.accountRepo, f.categoryRepo, f.txRepo, f.invoiceRepo, nil)
+	useCase := NewCreateTransactionUseCase(f.profileRepo, f.accountRepo, f.categoryRepo, f.txRepo, f.invoiceRepo, nil, nil)
 
 	confirmedStatus := "CONFIRMED"
 	input := CreateTransactionInput{
@@ -617,16 +628,25 @@ func TestCreditCardIncomeTransaction_NoInvoice(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	// Income transactions should NOT affect invoice
-	if tx.InvoiceID != nil {
-		t.Error("expected income transaction on credit card to have no invoice ID")
+	// The credit has to land on the bill it belongs to, or it never reduces it.
+	if tx.InvoiceID == nil {
+		t.Fatal("the estorno joined no invoice: the bill stays inflated by its amount, permanently")
+	}
+	inv, err := f.invoiceRepo.FindByID(*tx.InvoiceID)
+	if err != nil {
+		t.Fatalf("the invoice the credit points at does not exist: %v", err)
+	}
+	if !inv.ContainsDate(tx.OccurredOn) {
+		t.Fatalf("credit dated %s landed on the bill covering %s..%s",
+			tx.OccurredOn.Format("2006-01-02"),
+			inv.OpeningDate.Format("2006-01-02"), inv.ClosingDate.Format("2006-01-02"))
 	}
 }
 
 // Test: December year-end crossing
 func TestCreditCardTransaction_YearEndCrossing(t *testing.T) {
 	f := newTestFixtures()
-	useCase := NewCreateTransactionUseCase(f.profileRepo, f.accountRepo, f.categoryRepo, f.txRepo, f.invoiceRepo, nil)
+	useCase := NewCreateTransactionUseCase(f.profileRepo, f.accountRepo, f.categoryRepo, f.txRepo, f.invoiceRepo, nil, nil)
 
 	confirmedStatus := "CONFIRMED"
 
@@ -663,7 +683,7 @@ func TestCreditCardTransaction_YearEndCrossing(t *testing.T) {
 // Test: Invoice dates calculation
 func TestInvoiceDatesCalculation(t *testing.T) {
 	f := newTestFixtures()
-	useCase := NewCreateTransactionUseCase(f.profileRepo, f.accountRepo, f.categoryRepo, f.txRepo, f.invoiceRepo, nil)
+	useCase := NewCreateTransactionUseCase(f.profileRepo, f.accountRepo, f.categoryRepo, f.txRepo, f.invoiceRepo, nil, nil)
 
 	confirmedStatus := "CONFIRMED"
 	input := CreateTransactionInput{
@@ -705,7 +725,7 @@ func TestInvoiceDatesCalculation(t *testing.T) {
 // Test: RecalculateInvoiceAmount use case
 func TestRecalculateInvoiceAmount(t *testing.T) {
 	f := newTestFixtures()
-	createUC := NewCreateTransactionUseCase(f.profileRepo, f.accountRepo, f.categoryRepo, f.txRepo, f.invoiceRepo, nil)
+	createUC := NewCreateTransactionUseCase(f.profileRepo, f.accountRepo, f.categoryRepo, f.txRepo, f.invoiceRepo, nil, nil)
 	recalcUC := NewRecalculateInvoiceAmountUseCase(f.invoiceRepo, f.txRepo)
 
 	confirmedStatus := "CONFIRMED"
@@ -807,7 +827,7 @@ func TestCalculateReferenceMonth(t *testing.T) {
 // Test: PLANNED transaction should also be assigned to invoice
 func TestCreditCardPlannedTransaction_AssignedToInvoice(t *testing.T) {
 	f := newTestFixtures()
-	useCase := NewCreateTransactionUseCase(f.profileRepo, f.accountRepo, f.categoryRepo, f.txRepo, f.invoiceRepo, nil)
+	useCase := NewCreateTransactionUseCase(f.profileRepo, f.accountRepo, f.categoryRepo, f.txRepo, f.invoiceRepo, nil, nil)
 
 	// PLANNED status (default)
 	input := CreateTransactionInput{
@@ -902,7 +922,7 @@ func TestInvoiceWithDifferentConfigurations(t *testing.T) {
 			card.ClosingDay = &tc.closingDay
 			card.DueDay = &tc.dueDay
 
-			useCase := NewCreateTransactionUseCase(f.profileRepo, f.accountRepo, f.categoryRepo, f.txRepo, f.invoiceRepo, nil)
+			useCase := NewCreateTransactionUseCase(f.profileRepo, f.accountRepo, f.categoryRepo, f.txRepo, f.invoiceRepo, nil, nil)
 
 			confirmedStatus := "CONFIRMED"
 			input := CreateTransactionInput{
@@ -1425,7 +1445,11 @@ func TestAutoCloseInvoices_ShouldCloseMultipleInvoices(t *testing.T) {
 	}
 }
 
-func TestUpdateInvoice_PaidInvoice_ShouldReturnError(t *testing.T) {
+// A due date is what the statement says, not a consequence of having been paid.
+// Refusing to correct it on a settled bill made every wrong due date permanent: the
+// Nubank PF cycle 27/11..27/12 reads 03/02 where the bank says 05/01, and because the
+// bill is PAID there was no route to fix it short of editing the column by hand.
+func TestUpdateInvoice_PaidInvoice_DueDateIsStillCorrectable(t *testing.T) {
 	f := newTestFixtures()
 
 	inv, _ := invoice.New(invoice.CreateParams{
@@ -1438,22 +1462,68 @@ func TestUpdateInvoice_PaidInvoice_ShouldReturnError(t *testing.T) {
 	f.invoiceRepo.Create(inv)
 
 	useCase := NewUpdateInvoiceUseCase(f.invoiceRepo)
-
 	newDueDate := "2026-03-16"
-	input := UpdateInvoiceInput{
-		DueDate: &newDueDate,
+	updated, err := useCase.Execute(inv.ID, UpdateInvoiceInput{DueDate: &newDueDate})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := updated.DueDate.Format("2006-01-02"); got != newDueDate {
+		t.Errorf("dueDate = %s, want %s", got, newDueDate)
+	}
+	// Correcting a label must not disturb what was settled.
+	if updated.Status != invoice.StatusPaid {
+		t.Errorf("status = %s, want it to stay PAID", updated.Status)
+	}
+	if updated.PaidAmount == nil || *updated.PaidAmount != 500 {
+		t.Errorf("paidAmount = %v, want 500", updated.PaidAmount)
+	}
+}
+
+// The cycle boundaries are a different matter: they decide WHICH charges belong to
+// the bill, so moving them on a settled bill re-files real charges across two cycles
+// and the settled total stops describing anything.
+func TestUpdateInvoice_PaidInvoice_CycleBoundariesStayRefused(t *testing.T) {
+	f := newTestFixtures()
+
+	inv, _ := invoice.New(invoice.CreateParams{
+		BankAccountID: f.cardID,
+		ClosingDay:    f.closingDay,
+		DueDay:        f.dueDay,
+		ReferenceDate: time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC),
+	})
+	inv.Pay(500, time.Now())
+	f.invoiceRepo.Create(inv)
+	originalOpening, originalClosing := inv.OpeningDate, inv.ClosingDate
+
+	useCase := NewUpdateInvoiceUseCase(f.invoiceRepo)
+	closing, opening := "2026-03-20", "2026-02-20"
+
+	if _, err := useCase.Execute(inv.ID, UpdateInvoiceInput{ClosingDate: &closing}); err != ErrInvoiceAlreadyPaid {
+		t.Errorf("closingDate: err = %v, want ErrInvoiceAlreadyPaid", err)
+	}
+	if _, err := useCase.Execute(inv.ID, UpdateInvoiceInput{OpeningDate: &opening}); err != ErrInvoiceAlreadyPaid {
+		t.Errorf("openingDate: err = %v, want ErrInvoiceAlreadyPaid", err)
+	}
+	// And a due date sent ALONGSIDE a boundary is refused whole: a partially applied
+	// correction is worse than none.
+	newDue := "2026-03-16"
+	if _, err := useCase.Execute(inv.ID, UpdateInvoiceInput{DueDate: &newDue, ClosingDate: &closing}); err != ErrInvoiceAlreadyPaid {
+		t.Errorf("both: err = %v, want ErrInvoiceAlreadyPaid", err)
 	}
 
-	_, err := useCase.Execute(inv.ID, input)
-	if err != ErrInvoiceAlreadyPaid {
-		t.Errorf("expected ErrInvoiceAlreadyPaid, got %v", err)
+	stored, _ := f.invoiceRepo.FindByID(inv.ID)
+	if !stored.OpeningDate.Equal(originalOpening) || !stored.ClosingDate.Equal(originalClosing) {
+		t.Error("the cycle boundaries of a settled bill were moved")
+	}
+	if stored.DueDate.Format("2006-01-02") == newDue {
+		t.Error("the due date was applied by a call that refused")
 	}
 }
 
 // Test: ListInvoices should NOT recalculate amount for CLOSED invoices
 func TestListInvoices_ShouldAlwaysRecalculateAmount_EvenWhenClosed(t *testing.T) {
 	f := newTestFixtures()
-	createTxUC := NewCreateTransactionUseCase(f.profileRepo, f.accountRepo, f.categoryRepo, f.txRepo, f.invoiceRepo, nil)
+	createTxUC := NewCreateTransactionUseCase(f.profileRepo, f.accountRepo, f.categoryRepo, f.txRepo, f.invoiceRepo, nil, nil)
 
 	confirmedStatus := "CONFIRMED"
 
@@ -1505,7 +1575,7 @@ func TestListInvoices_ShouldAlwaysRecalculateAmount_EvenWhenClosed(t *testing.T)
 // Test: ListInvoices SHOULD recalculate amount for OPEN invoices
 func TestListInvoices_ShouldRecalculateOpenInvoiceAmount(t *testing.T) {
 	f := newTestFixtures()
-	createTxUC := NewCreateTransactionUseCase(f.profileRepo, f.accountRepo, f.categoryRepo, f.txRepo, f.invoiceRepo, nil)
+	createTxUC := NewCreateTransactionUseCase(f.profileRepo, f.accountRepo, f.categoryRepo, f.txRepo, f.invoiceRepo, nil, nil)
 
 	confirmedStatus := "CONFIRMED"
 
@@ -1569,7 +1639,7 @@ func TestListInvoices_ShouldRecalculateOpenInvoiceAmount(t *testing.T) {
 // Test: GetInvoice should ALWAYS recalculate amount from transactions, even for CLOSED invoices
 func TestGetInvoice_ShouldAlwaysRecalculateAmount_EvenWhenClosed(t *testing.T) {
 	f := newTestFixtures()
-	createTxUC := NewCreateTransactionUseCase(f.profileRepo, f.accountRepo, f.categoryRepo, f.txRepo, f.invoiceRepo, nil)
+	createTxUC := NewCreateTransactionUseCase(f.profileRepo, f.accountRepo, f.categoryRepo, f.txRepo, f.invoiceRepo, nil, nil)
 
 	confirmedStatus := "CONFIRMED"
 	input := CreateTransactionInput{
@@ -1639,7 +1709,7 @@ func TestGetOrCreateInvoice_HighClosingDay_ShouldCreateNextInvoiceWhenCurrentExi
 	f.invoiceRepo.Create(marchInv)
 
 	// Transaction on Mar 4 should auto-create April invoice
-	useCase := NewCreateTransactionUseCase(f.profileRepo, f.accountRepo, f.categoryRepo, f.txRepo, f.invoiceRepo, nil)
+	useCase := NewCreateTransactionUseCase(f.profileRepo, f.accountRepo, f.categoryRepo, f.txRepo, f.invoiceRepo, nil, nil)
 
 	confirmedStatus := "CONFIRMED"
 	input := CreateTransactionInput{
@@ -1669,8 +1739,11 @@ func TestGetOrCreateInvoice_HighClosingDay_ShouldCreateNextInvoiceWhenCurrentExi
 		t.Errorf("expected April invoice, got %s", newInv.ReferenceDate.Month())
 	}
 
-	// The April invoice opening should be Feb 25 (day after March invoice closing Feb 24)
-	expectedOpening := time.Date(2026, 2, 25, 0, 0, 0, 0, time.UTC)
+	// The new invoice opens ON the previous closing date, not the day after.
+	// ContainsDate is [opening, closing), so Feb 24 is excluded from the March
+	// invoice; opening on Feb 25 would leave a purchase made on Feb 24 with no
+	// invoice at all. Opening on Feb 24 covers it exactly once.
+	expectedOpening := time.Date(2026, 2, 24, 0, 0, 0, 0, time.UTC)
 	if !newInv.OpeningDate.Equal(expectedOpening) {
 		t.Errorf("expected April invoice opening on %s, got %s", expectedOpening.Format("2006-01-02"), newInv.OpeningDate.Format("2006-01-02"))
 	}
@@ -1690,5 +1763,115 @@ func TestGetOrCreateInvoice_HighClosingDay_ShouldCreateNextInvoiceWhenCurrentExi
 	}
 	if *tx2.InvoiceID != *tx.InvoiceID {
 		t.Errorf("expected same invoice ID for second transaction, got different: %s vs %s", *tx2.InvoiceID, *tx.InvoiceID)
+	}
+}
+
+// A refund is credited back onto the card carrying the same invoice_id as the
+// purchase it reverses. Reading the invoice must net it out, not add it: the
+// correction cannot make the bill bigger. Editing a card purchase and flipping
+// only its type from EXPENSE to INCOME keeps the invoice link, so this state is
+// reachable through the API and not a hypothetical.
+func TestGetInvoice_NetsARefundInsteadOfAddingIt(t *testing.T) {
+	f := newTestFixtures()
+	createTxUC := NewCreateTransactionUseCase(f.profileRepo, f.accountRepo, f.categoryRepo, f.txRepo, f.invoiceRepo, nil, nil)
+
+	confirmed := "CONFIRMED"
+	purchase, err := createTxUC.Execute(CreateTransactionInput{
+		ProfileID:     f.profileID,
+		BankAccountID: f.cardID,
+		CategoryID:    &f.categoryID,
+		Type:          "EXPENSE",
+		Status:        &confirmed,
+		Amount:        100.00,
+		Currency:      "BRL",
+		Description:   "Compra",
+		OccurredOn:    "2026-01-05",
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// The refund is written straight to the repository: creating an INCOME on a
+	// card through the use case is a different argument, and what matters here
+	// is how the invoice reads a credit that is already linked to it. Editing a
+	// card purchase and flipping only its type produces exactly this row.
+	refund, err := transaction.New(transaction.CreateParams{
+		ProfileID:     f.profileID,
+		BankAccountID: f.cardID,
+		CategoryID:    &f.categoryID,
+		InvoiceID:     purchase.InvoiceID,
+		Type:          transaction.TypeIncome,
+		Amount:        30.00,
+		Currency:      "BRL",
+		Description:   "Estorno parcial",
+		OccurredOn:    time.Date(2026, 1, 6, 0, 0, 0, 0, time.UTC),
+	})
+	if err != nil {
+		t.Fatalf("building the refund: %v", err)
+	}
+	refund.Status = transaction.StatusConfirmed
+	if err := f.txRepo.Create(refund); err != nil {
+		t.Fatalf("storing the refund: %v", err)
+	}
+
+	result, err := NewGetInvoiceUseCase(f.invoiceRepo, f.txRepo).Execute(*purchase.InvoiceID)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if result.Amount != 70.00 {
+		t.Errorf("invoice amount = %.2f, want 70.00 (100 charged, 30 refunded)", result.Amount)
+	}
+}
+
+func (f *fakeTransactionRepoWithInvoice) DeleteMany(ids []string) error {
+	for _, id := range ids {
+		if err := f.Delete(id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (f *fakeTransactionRepoWithInvoice) ReverseMany(txns []*transaction.Transaction) error {
+	for _, t := range txns {
+		if err := f.Update(t); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// CancelStatus mirrors the real repository: a cancellation keeps its motive and its
+// actor. A fake that dropped them would let the use case pass while production
+// recorded nothing — which is exactly how the gap it covers went unnoticed.
+func (f *fakeTransactionRepoWithInvoice) CancelStatus(txn *transaction.Transaction, occurredOn time.Time) error {
+	txn.OccurredOn = occurredOn
+	return nil
+}
+
+func (f *fakeTransactionRepoWithInvoice) SumLivePaymentsByInvoiceID(string) (float64, error) {
+	return 0, nil
+}
+
+// Paying a converted bill is refused, and the refusal has to say why: "invalid
+// input" tells the operator their amount was wrong, when what is wrong is that
+// nobody owes this bill at all.
+func TestPayInvoiceExplainsWhyAConvertedBillIsRefused(t *testing.T) {
+	bill := &invoice.Invoice{
+		ID: "inv", BankAccountID: "card", Amount: 1000, Status: invoice.StatusClosed,
+		ReferenceDate: time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC),
+		OpeningDate:   time.Date(2026, 9, 10, 0, 0, 0, 0, time.UTC),
+		ClosingDate:   time.Date(2026, 10, 9, 0, 0, 0, 0, time.UTC),
+		DueDate:       time.Date(2026, 10, 14, 0, 0, 0, 0, time.UTC),
+	}
+	if err := bill.Refinance("credito", bill.DueDate); err != nil {
+		t.Fatalf("Refinance: %v", err)
+	}
+
+	if err := bill.Pay(1000, bill.DueDate); err == nil {
+		t.Fatal("expected a converted bill to refuse payment")
+	} else if !strings.Contains(err.Error(), "debt conversion") {
+		t.Errorf("reason = %q, want it to name the conversion", err.Error())
 	}
 }

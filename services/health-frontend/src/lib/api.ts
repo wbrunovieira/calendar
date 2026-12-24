@@ -16,7 +16,9 @@ import {
   ExerciseFormData,
 } from '@/types/health';
 
-const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3336/api/v1';
+// Same-origin proxy (app/api/health-backend) that forwards to calendar-health and adds the API
+// token on the server, so the token never reaches the browser.
+const API_BASE = '/api/health-backend';
 
 async function fetchApi<T>(endpoint: string, options?: RequestInit): Promise<T> {
   const response = await fetch(`${API_BASE}${endpoint}`, {

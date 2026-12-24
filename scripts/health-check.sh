@@ -51,18 +51,37 @@ EXPECTED_CONTAINERS=(
     wb-project-manager
 )
 
-# Endpoints: "label|url|expected_http_code"
+# Endpoints: "label|url|expected_http_codes" (comma-separated)
 ENDPOINTS=(
     "Calendar API|https://calendar-api.wbdigitalsolutions.com/|200"
     "Finances API|https://calendar-finances.wbdigitalsolutions.com/|200"
     "Health API|https://calendar-health.wbdigitalsolutions.com/api/v1/health|200"
     "Agents API|https://agents.wbdigitalsolutions.com/health|200"
-    "Calendar UI|https://calendar.wbdigitalsolutions.com/|302"
-    "Finances UI|https://finances.wbdigitalsolutions.com/|302"
-    "Health UI|https://health.wbdigitalsolutions.com/|302"
+    # 302 = Authelia login, 307 = the app's own login (after Authelia is removed)
+    "Calendar UI|https://calendar.wbdigitalsolutions.com/|302,307"
+    "Finances UI|https://finances.wbdigitalsolutions.com/|302,307"
+    "Health UI|https://health.wbdigitalsolutions.com/|302,307"
     "Langfuse|https://calendar-langfuse.wbdigitalsolutions.com/|302"
     "Authelia|http://127.0.0.1:9092/api/health|200"
     "Projects|https://projects.wbdigitalsolutions.com/|302"
+)
+
+# Routes that must refuse an anonymous request: "label|url". Closed means 401/403 (APIs) or
+# 302/307 (pages sent to a login). Anything else alerts: a 2xx is an open door, and so is a 405
+# on a POST-only route (the route ran instead of the auth check), or a 404 from a probe that
+# drifted and no longer proves anything.
+AUTH_REQUIRED_ROUTES=(
+    "Calendar API|https://calendar-api.wbdigitalsolutions.com/calendars"
+    "Finances API|https://calendar-finances.wbdigitalsolutions.com/api/v1/bank-accounts"
+    "Health API|https://calendar-health.wbdigitalsolutions.com/api/v1/profiles"
+    "Agents API|https://agents.wbdigitalsolutions.com/openapi.json"
+    # Second agents vhost (n8n's), not behind Authelia: POST-only, so 405 = open, 401 = closed.
+    "Agents API (n8n)|https://calendar-agents.wbdigitalsolutions.com/agents/transaction"
+    "Calendar UI|https://calendar.wbdigitalsolutions.com/habits"
+    "Calendar proxy|https://calendar.wbdigitalsolutions.com/api/backend/calendars"
+    "Finances UI|https://finances.wbdigitalsolutions.com/"
+    "Health UI|https://health.wbdigitalsolutions.com/activities"
+    "Health proxy|https://health.wbdigitalsolutions.com/api/health-backend/profiles"
 )
 
 # SSL domains to check
@@ -83,6 +102,11 @@ SSL_DOMAINS=(
 NOW=$(date '+%d/%m/%Y %H:%M')
 ALERTS=()
 WARNINGS=()
+# Every section the message interpolates starts out defined: under `set -u` an
+# unset one would kill the script before format_message and send nothing at all.
+LEDGER_SECTION="Financeiro: nao verificado"
+HOST_SECTION=""; CONTAINER_SECTION=""; ENDPOINT_SECTION=""
+SSL_SECTION=""; DB_SECTION=""; BACKUP_SECTION=""; SECURITY_SECTION=""; AUTH_SECTION=""
 
 log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1" >> "$LOG_FILE"; }
 add_alert()   { ALERTS+=("$1"); }
@@ -183,9 +207,10 @@ check_endpoints() {
 
     for entry in "${ENDPOINTS[@]}"; do
         IFS='|' read -r label url expected <<< "$entry"
-        CODE=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$url" 2>/dev/null || echo "000")
+        # curl prints 000 itself when it can't connect; `|| true` only keeps set -e quiet.
+        CODE=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$url" 2>/dev/null || true)
 
-        if [[ "$CODE" == "$expected" ]]; then
+        if [[ ",${expected}," == *",${CODE},"* ]]; then
             EP_OK=$((EP_OK + 1))
         else
             add_alert "${label}: fora do ar (HTTP ${CODE})"
@@ -198,6 +223,34 @@ check_endpoints() {
         ENDPOINT_SECTION="Sites: ${EP_OK}/${EP_TOTAL} respondendo"
     else
         ENDPOINT_SECTION="Sites: ${EP_OK}/${EP_TOTAL} respondendo${EP_ISSUES}"
+    fi
+}
+
+# Anonymous requests must be refused. 000 (no answer) can't prove anything either way, so
+# those are listed as unverified rather than counted as closed.
+check_auth_required() {
+    local closed=0 unverified=0 total=${#AUTH_REQUIRED_ROUTES[@]} issues="" skipped=""
+    for entry in "${AUTH_REQUIRED_ROUTES[@]}"; do
+        IFS='|' read -r label url <<< "$entry"
+        local code
+        code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$url" 2>/dev/null || true)
+        case "$code" in
+            401|403|302|307) closed=$((closed + 1)) ;;
+            000|"")
+                unverified=$((unverified + 1))
+                skipped="${skipped}
+  - ${label}: sem resposta" ;;
+            *)
+                add_alert "${label}: ABERTO sem autenticacao (HTTP ${code})"
+                issues="${issues}
+  - ${label}: ${code}" ;;
+        esac
+    done
+    local open=$((total - closed - unverified))
+    if [[ "$open" -eq 0 && "$unverified" -eq 0 ]]; then
+        AUTH_SECTION="Autenticacao: ${closed}/${total} rotas fechadas"
+    else
+        AUTH_SECTION="Autenticacao: ${closed}/${total} fechadas, ${open} ABERTA(S), ${unverified} nao verificada(s)${issues}${skipped}"
     fi
 }
 
@@ -254,6 +307,242 @@ check_databases() {
     [[ "$PROJ_DB_SIZE" == "ERRO" ]] && add_alert "Banco Projects: arquivo nao encontrado"
 
     DB_SECTION="Bancos: Calendar ${CAL_DB_SIZE} | Langfuse ${LF_DB_SIZE} | Projects ${PROJ_DB_SIZE}"
+}
+
+# ── 5b. Backup Freshness ─────────────────────────────────────
+#
+# The monitor ran green every day for 86 days while the backup was dead.
+# It checked containers, disk, SSL, endpoints and databases — everything
+# except whether the thing that protects the data had actually run.
+#
+# Root cause on 2026-07-25: scripts/backup.sh is tracked in git without the
+# execute bit, so every deploy reset the mode and cron answered "Permission
+# denied" into a log nobody reads. The mode is fixed in the same change as
+# this check, but a mode is one `git checkout` away from being lost again —
+# whereas an alert that fires when no backup landed catches ANY cause, including
+# the ones nobody thought of.
+#
+# Reads the local log rather than listing the remote: the upload is the slow,
+# flaky part and a monitor must not depend on it to report. The log line is
+# written only after the upload succeeds.
+check_backup() {
+    local marker="/var/log/calendar-backup.log"
+    local age_h="?"
+
+    if [[ ! -f "$marker" ]]; then
+        add_alert "Backup: log nao existe — o cron nunca rodou"
+        BACKUP_SECTION="Backup: SEM LOG"
+        return
+    fi
+
+    # The last line the script writes after a successful upload.
+    local last_ok
+    last_ok=$(grep -E "Upload concluido" "$marker" 2>/dev/null | tail -1 || true)
+
+    if [[ -z "$last_ok" ]]; then
+        add_alert "Backup: nenhum upload bem-sucedido no log"
+        BACKUP_SECTION="Backup: NUNCA CONCLUIDO"
+        return
+    fi
+
+    # Timestamps look like [2026-10-19 15:13:53].
+    local ts
+    ts=$(echo "$last_ok" | sed -n 's/^\[\([0-9-]* [0-9:]*\)\].*/\1/p')
+    local epoch
+    epoch=$(date -d "$ts" +%s 2>/dev/null || echo "")
+
+    if [[ -z "$epoch" ]]; then
+        add_warning "Backup: nao consegui ler a data do ultimo upload"
+        BACKUP_SECTION="Backup: data ilegivel"
+        return
+    fi
+
+    age_h=$(( ( $(date +%s) - epoch ) / 3600 ))
+
+    # The backup runs daily at 07:00 UTC. 36h allows one missed run to be a
+    # warning before it becomes an alert, so a single transient failure does
+    # not cry wolf while a dead cron still gets caught within two days.
+    if (( age_h > 72 )); then
+        add_alert "Backup: ultimo ha ${age_h}h (mais de 3 dias) — PROTECAO PERDIDA"
+    elif (( age_h > 36 )); then
+        add_warning "Backup: ultimo ha ${age_h}h — pulou pelo menos um dia"
+    fi
+
+    # The execute bit is the specific thing that broke, so it is named.
+    if [[ ! -x /opt/calendar/scripts/backup.sh ]]; then
+        add_alert "Backup: backup.sh perdeu o bit de execucao — o cron vai falhar"
+    fi
+
+    BACKUP_SECTION="Backup: ultimo ha ${age_h}h"
+}
+
+# ── 6. Ledger checks (finances) ───────────────────────────────
+# The two checks that answer "is the money right?", neither of which ran
+# anywhere before: /health/invariants compares the ledger against ITSELF, and
+# /health/bank-reconciliation compares it against the BANK over Open Finance.
+#
+# Both are hit on 127.0.0.1 on purpose: the public route sits behind Authelia,
+# so from outside this box the honest answer is always 302.
+#
+# The status code carries the verdict, because this cron has no jq: 200 a real
+# answer, 409 a finding, 501 the feature is not configured, 503 the bank could
+# not be reached.
+#
+# The 200 branch PRINTS THE SUMMARY rather than declaring agreement. A card
+# difference is advisory — reported without failing the check — so the first
+# version of this answered 200 and printed the single word "bate" while a card
+# was R$ 517,45 out, which is the exact incident the endpoint was built for.
+check_ledger() {
+    local base="http://127.0.0.1:3335/api/v1/health"
+    local body code detail issues=""
+    body=$(mktemp)
+
+    # Checked HERE, in the main shell, and not where the file is written: the
+    # counter is read through `n=$(bankrec_failures)`, and a command
+    # substitution runs in a SUBSHELL — an add_warning in there appends to a
+    # copy of the array and is thrown away. `touch` rather than a redirection
+    # so the probe cannot truncate the counter it is testing.
+    if ! { touch "$BANKREC_STATE"; } 2>/dev/null; then
+        add_warning "Nao consegui gravar ${BANKREC_STATE}: o contador de dias sem conferir o banco nao avanca, a escalada para ALERTA nunca dispara"
+    fi
+
+    # The endpoint builds its own one-line verdict in `summary`, so this reads
+    # ONE value instead of re-deriving it. Grepping every "name" out of the
+    # payload reported the advisory cards and silently dropped the unanswered
+    # accounts, whose names live in a plain string array.
+    read_summary() { grep -o '"summary":"[^"]*"' "$body" 2>/dev/null | cut -d'"' -f4 || true; }
+
+    # fetch_code writes the body to $body and echoes the status code — or 000
+    # when curl could not FINISH, which includes a 200 whose body was cut off
+    # mid-write. The server's WriteTimeout can do exactly that, and curl still
+    # reports 200 for the header it already read: without this, a truncated
+    # answer reads as a calm 200 with no summary and raises nothing.
+    fetch_code() {
+        local out rc=0
+        out=$(curl -s -o "$body" -w '%{http_code}' --max-time 20 "$1") || rc=$?
+        if [[ "$rc" -ne 0 ]]; then echo "000"; else echo "${out:-000}"; fi
+    }
+
+    # Ledger against itself.
+    code=$(fetch_code "${base}/invariants")
+    case "${code:-000}" in
+        200) issues="${issues}
+  - Invariantes: ok" ;;
+        409) add_alert "Invariantes do financeiro: divergencia encontrada"
+             issues="${issues}
+  - Invariantes: DIVERGENCIA
+    detalhe: curl -s ${base}/invariants" ;;
+        *)   add_warning "Invariantes do financeiro nao responderam (HTTP ${code:-000})"
+             issues="${issues}
+  - Invariantes: sem resposta (${code:-000})" ;;
+    esac
+
+    # Ledger against the bank. The budget is 20s because the server's own
+    # WriteTimeout is 15s: a longer one cannot buy an answer the server is no
+    # longer allowed to write.
+    code=$(fetch_code "${base}/bank-reconciliation")
+    case "${code:-000}" in
+        200) detail=$(read_summary)
+             if [[ -z "$detail" ]]; then
+                 # 200 with a body this cannot read: the payload shape changed,
+                 # or it came back empty. Either way nobody checked anything,
+                 # and silence here is the whole failure mode.
+                 add_warning "Banco x sistema: respondeu 200 sem resumo legivel (formato mudou?)"
+             fi
+             issues="${issues}
+  - Banco x sistema: ${detail:-respondeu 200 sem resumo}"
+             # An advisory difference does not fail the check — the two sides do
+             # not yet measure the same set on a card — but it must not pass as
+             # agreement either.
+             if [[ "$detail" == *"informativo (cartoes):"* ]]; then
+                 add_warning "Banco x sistema: diferenca em cartao, nao verificada — ${detail}"
+             fi
+             bankrec_failures 0 >/dev/null ;;
+        409) detail=$(read_summary)
+             add_alert "Banco x sistema: ${detail:-conciliacao com pendencia}"
+             issues="${issues}
+  - Banco x sistema: PENDENCIA${detail:+ — ${detail}}
+    detalhe: curl -s ${base}/bank-reconciliation"
+             bankrec_failures 0 >/dev/null ;;
+        501) # Not the bank's fault: the key was never set. Reported as its own
+             # thing so nobody spends a morning on an outage that is a blank env
+             # var — and escalated, because a feature switched off behind a daily
+             # low-severity warning is a feature that stays off.
+             bankrec_failures_escalate "Conciliacao bancaria DESLIGADA (MCP_AI_API_KEY nao configurada)"
+             issues="${issues}
+  - Banco x sistema: desligado (sem MCP_AI_API_KEY)" ;;
+        503) # The provider's own reason is in the body — a stale consent needs a
+             # reconnect, and that never reads as "the bank is down".
+             local reason=""
+             grep -q "not_connected" "$body" 2>/dev/null && reason=" — consentimento caiu, reconectar o banco"
+             bankrec_failures_escalate "Conciliacao bancaria indisponivel (open finance fora)${reason}"
+             issues="${issues}
+  - Banco x sistema: open finance fora${reason}" ;;
+        *)   bankrec_failures_escalate "Conciliacao bancaria nao respondeu (HTTP ${code:-000})"
+             issues="${issues}
+  - Banco x sistema: sem resposta (${code:-000})" ;;
+    esac
+
+    rm -f "$body"
+    LEDGER_SECTION="Financeiro:${issues}"
+}
+
+# bankrec_failures records how many days in a row the comparison failed to
+# produce an answer, and echoes the count. `bankrec_failures 0` resets it.
+#
+# A check that dies quietly is worse than no check: on this server a webhook was
+# dead for two months behind exactly this kind of daily low-severity line.
+BANKREC_STATE="${BANKREC_STATE:-/var/log/health-check-bankrec.state}"
+
+# write_state stores "<date> <count>". The grouped redirection is deliberate:
+# `echo x > f 2>/dev/null` does NOT suppress a failure to OPEN f — bash reports
+# that on its own stderr, which in cron goes to mail nobody reads. If the file
+# cannot be written the counter can never grow, so the escalation below would
+# sit on "dia 1" forever: that has to be said out loud, not swallowed.
+write_state() {
+    { echo "$1" > "$BANKREC_STATE"; } 2>/dev/null || true
+}
+
+bankrec_failures() {
+    local today n=0 stored_date="" stored_n=0
+    today=$(date '+%Y-%m-%d')
+
+    if [[ -r "$BANKREC_STATE" ]]; then
+        read -r stored_date stored_n < "$BANKREC_STATE" || true
+        stored_n=$(printf '%s' "${stored_n:-0}" | tr -dc '0-9')
+    fi
+    stored_n=${stored_n:-0}
+
+    if [[ "${1:-}" == "0" ]]; then
+        # A real answer today. The date is cleared along with the count so a
+        # later failure on this same day still counts as day 1.
+        write_state "- 0"
+        echo 0
+        return
+    fi
+
+    # DAYS in a row, not runs: several manual runs in one morning used to reach
+    # the alert in minutes, and the message says "dias".
+    if [[ "$stored_date" == "$today" ]]; then
+        n=$stored_n
+        [[ "$n" -eq 0 ]] && n=1
+    else
+        n=$(( stored_n + 1 ))
+    fi
+    write_state "$today $n"
+    echo "$n"
+}
+
+# bankrec_failures_escalate warns on the first days and ALERTS once it has been
+# failing for three, so a permanent silence cannot hide in the warnings.
+bankrec_failures_escalate() {
+    local n
+    n=$(bankrec_failures)
+    if [[ "$n" -ge 3 ]]; then
+        add_alert "$1 — ${n} dias seguidos sem conferir o banco"
+    else
+        add_warning "$1 (dia ${n})"
+    fi
 }
 
 # ── 6. Security Checks ────────────────────────────────────────
@@ -352,10 +641,14 @@ ${HOST_SECTION}
 ${CONTAINER_SECTION}
 
 ${ENDPOINT_SECTION}
+${AUTH_SECTION}
 
 ${SSL_SECTION}
 
 ${DB_SECTION}
+${BACKUP_SECTION}
+
+${LEDGER_SECTION}
 
 ${SECURITY_SECTION}"
 
@@ -476,8 +769,11 @@ main() {
     collect_host
     collect_containers
     check_endpoints
+    check_auth_required
     check_ssl
     check_databases
+    check_backup
+    check_ledger
     check_security
     format_message
 

@@ -1,6 +1,8 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { getLocalDateString } from '@/utils/format';
+import { datesForConfirmedPayment } from '@/utils/confirmRecurring';
 import AppLayout, { useProfile } from '@/components/layout/AppLayout';
 import TransactionForm from '@/components/finances/TransactionForm';
 import TransactionsTable from '@/components/finances/TransactionsTable';
@@ -53,7 +55,7 @@ const defaultFilters: TransactionFilters = {
 
 export default function FinancesPage() {
   // Use shared profile context
-  const { profiles, selectedProfileId, selectedProfile, isLoading: profilesLoading } = useProfile();
+  const { loadError, profiles, selectedProfileId, selectedProfile, isLoading: profilesLoading } = useProfile();
   const labels = getProfileLabels(selectedProfile);
   const { toast, confirm } = useToast();
 
@@ -437,9 +439,7 @@ export default function FinancesPage() {
         currency: recurring.currency,
         description: recurring.description,
         notes: recurring.notes,
-        occurredOn: recurring.nextOccurrence.includes('T')
-          ? recurring.nextOccurrence.split('T')[0]
-          : recurring.nextOccurrence,
+        ...datesForConfirmedPayment(recurring.nextOccurrence, getLocalDateString()),
       };
 
       await api.post('/transactions', transactionData);
@@ -525,13 +525,18 @@ export default function FinancesPage() {
               <div className="bg-white/5 border border-white/10 rounded-2xl p-8 text-center text-white/70">
                 Carregando perfis...
               </div>
+            ) : loadError ? (
+              <div className="bg-white/10 border border-rose-400/30 rounded-2xl p-8 text-center text-white/70">
+                Nao foi possivel carregar seus dados. O servidor nao respondeu como esperado —
+                isso nao significa que a sua conta esta vazia. Tente recarregar a pagina.
+              </div>
             ) : profiles.length === 0 ? (
               <div className="bg-white/10 border border-white/10 rounded-2xl p-8 text-center text-white/70">
                 Cadastre um perfil financeiro para começar a registrar lançamentos.
               </div>
             ) : selectedProfile && (
               <>
-<CashflowSummary transactions={transactions} accounts={filteredAccounts} currentInvoices={currentInvoices} />
+<CashflowSummary transactions={transactions} accounts={filteredAccounts} currentInvoices={currentInvoices} invoicesByAccount={invoicesByAccount} />
 
                 <div className="space-y-6">
                     <QuickExpense

@@ -1,31 +1,58 @@
 package usecases
 
 import (
+	"strings"
 	"time"
 
 	"github.com/brunovieira/calendar-finances/internal/domain/bankaccount"
 )
 
 type UpdateBankAccountInput struct {
-	ProfileID       string   `json:"profileId"`
-	Name            string   `json:"name"`
-	Type            string   `json:"type"`
-	CurrentBalance  float64  `json:"currentBalance"`
-	Currency        string   `json:"currency"`
-	IsActive        bool     `json:"isActive"`
-	BankName        *string  `json:"bankName,omitempty"`
-	BankCode        *string  `json:"bankCode,omitempty"`
-	Agency          *string  `json:"agency,omitempty"`
-	AccountNumber   *string  `json:"accountNumber,omitempty"`
-	AccountDigit    *string  `json:"accountDigit,omitempty"`
-	Color           *string  `json:"color,omitempty"`
-	Icon            *string  `json:"icon,omitempty"`
-	Description     *string  `json:"description,omitempty"`
-	CreditLimit     *float64 `json:"creditLimit,omitempty"`
-	DueDay          *int     `json:"dueDay,omitempty"`
-	ClosingDay      *int     `json:"closingDay,omitempty"`
-	LinkedAccountID *string  `json:"linkedAccountId,omitempty"`
-	DisplayOrder    *int     `json:"displayOrder,omitempty"`
+	ProfileID string `json:"profileId"`
+	Name      string `json:"name"`
+	Type      string `json:"type"`
+	// CurrentBalance is deliberately absent. The account form is not a way to set a
+	// balance: a balance is initialBalance plus the sum of the account's confirmed
+	// transactions, and editing a name or a closing day says nothing about those.
+	//
+	// It used to be here, as a non-pointer float64 assigned straight onto the
+	// account. That meant any client could name a balance, and a body that merely
+	// omitted the field set it to zero — with every guard around the balance
+	// (Apply's mandatory reason and author, the balance_adjustments trail, the
+	// invariant report) standing next to a door the cadastro endpoint left open.
+	// A payload still carrying the key is ignored rather than rejected, so the
+	// existing forms keep working; it simply no longer does anything.
+	//
+	// To correct a balance deliberately, use POST /bank-accounts/{id}/recalculate-balance.
+	//
+	// InitialBalance is the seed balance the account was created with. It is a
+	// pointer because omitting it must preserve the stored value: only send it to
+	// correct a seed that was cadastrado wrong, since every later balance derives
+	// from it.
+	InitialBalance *float64 `json:"initialBalance,omitempty"`
+	// ProviderAccountID maps this account to its id at the data provider, which is how
+	// an imported statement line finds where it belongs.
+	//
+	// A pointer, and omitting it PRESERVES what is stored — the same reason
+	// InitialBalance is one. This route is a full replace, and a mapping silently
+	// wiped by an unrelated edit would make the next import answer 404 for an account
+	// that was working yesterday. Send an empty string to unmap deliberately.
+	ProviderAccountID *string  `json:"providerAccountId,omitempty"`
+	Currency          string   `json:"currency"`
+	IsActive          bool     `json:"isActive"`
+	BankName          *string  `json:"bankName,omitempty"`
+	BankCode          *string  `json:"bankCode,omitempty"`
+	Agency            *string  `json:"agency,omitempty"`
+	AccountNumber     *string  `json:"accountNumber,omitempty"`
+	AccountDigit      *string  `json:"accountDigit,omitempty"`
+	Color             *string  `json:"color,omitempty"`
+	Icon              *string  `json:"icon,omitempty"`
+	Description       *string  `json:"description,omitempty"`
+	CreditLimit       *float64 `json:"creditLimit,omitempty"`
+	DueDay            *int     `json:"dueDay,omitempty"`
+	ClosingDay        *int     `json:"closingDay,omitempty"`
+	LinkedAccountID   *string  `json:"linkedAccountId,omitempty"`
+	DisplayOrder      *int     `json:"displayOrder,omitempty"`
 
 	// Investment-specific fields
 	InvestmentType *string    `json:"investmentType,omitempty"`
@@ -55,7 +82,20 @@ func (uc *UpdateBankAccountUseCase) Execute(id string, input UpdateBankAccountIn
 	account.ProfileID = input.ProfileID
 	account.Name = input.Name
 	account.Type = bankaccount.AccountType(input.Type)
-	account.CurrentBalance = input.CurrentBalance
+	// A balance is always initialBalance + the sum of its transactions. Correcting
+	// the seed must therefore shift the current balance by the same delta —
+	// the transactions themselves did not change.
+	if input.InitialBalance != nil {
+		account.CurrentBalance += *input.InitialBalance - account.InitialBalance
+		account.InitialBalance = *input.InitialBalance
+	}
+	if input.ProviderAccountID != nil {
+		if trimmed := strings.TrimSpace(*input.ProviderAccountID); trimmed == "" {
+			account.ProviderAccountID = nil
+		} else {
+			account.ProviderAccountID = &trimmed
+		}
+	}
 	if input.Currency == "" {
 		// keep existing currency
 	} else if !bankaccount.IsValidCurrency(input.Currency) {

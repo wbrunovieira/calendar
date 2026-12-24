@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { cashOnHand } from '@/utils/accountGroups';
 import Link from 'next/link';
 import AppLayout, { useProfile } from '@/components/layout/AppLayout';
 import { useToast } from '@/components/ui/Toast';
@@ -121,8 +122,10 @@ export default function PlanPage() {
       const recEndOn = r.endOn ? parseLocalDate(r.endOn) : undefined;
       if (recEndOn) recEndOn.setHours(23, 59, 59, 999);
 
-      // Start from nextOccurrence
-      let cur = parseLocalDate(r.nextOccurrence);
+      // Project from the date the RULE gives, not from the stored state: the
+      // stored one can be in the past (a turn that never generated), and this
+      // screen is about what is still to come.
+      let cur = parseLocalDate(r.nextByRule || r.nextOccurrence);
 
       const addDays = (d: Date, n: number) => {
         const c = new Date(d);
@@ -183,8 +186,11 @@ export default function PlanPage() {
     return { items, totals };
   }, [recurrings, startDate, endDate]);
 
+  // Cash only. A card's balance is debt derived from its bills, so adding it
+  // here subtracted what is owed from what is available under the label
+  // "Saldo atual".
   const totalBalance = useMemo(
-    () => accounts.filter((a) => a.profileId === selectedProfileId).reduce((sum, a) => sum + a.currentBalance, 0),
+    () => cashOnHand(accounts.filter((a) => a.profileId === selectedProfileId)),
     [accounts, selectedProfileId]
   );
 

@@ -2,70 +2,24 @@ package bankaccount
 
 import (
 	"errors"
-	"fmt"
 	"time"
 
 	"github.com/google/uuid"
 )
 
-type AccountType string
+// ErrNotFound is the one value that means "no such account".
+//
+// Every layer used to mint its own errors.New with this same text, so errors.Is was
+// always false and a missing account reached the caller indistinguishable from a
+// database failure — opposite decisions for a cron deciding whether to retry.
+var ErrNotFound = errors.New("bank account not found")
 
-const (
-	AccountTypeChecking    AccountType = "CHECKING"
-	AccountTypeSavings     AccountType = "SAVINGS"
-	AccountTypeInvestment  AccountType = "INVESTMENT"
-	AccountTypeCreditCard  AccountType = "CREDIT_CARD"
-	AccountTypeCash        AccountType = "CASH"
-	AccountTypeExchange    AccountType = "EXCHANGE" // Corretoras de cripto (Binance, OKX, Rabbit)
-	AccountTypeWallet      AccountType = "WALLET"   // Carteiras de cripto (Ledger, MetaMask)
-	AccountTypeOther       AccountType = "OTHER"
-)
-
-// InvestmentType represents the type of investment product
-type InvestmentType string
-
-const (
-	InvestmentTypeSavingsBox InvestmentType = "SAVINGS_BOX" // Caixinha (Nubank, etc.)
-	InvestmentTypeCDB        InvestmentType = "CDB"         // Certificado de Depósito Bancário
-	InvestmentTypeLCI        InvestmentType = "LCI"         // Letra de Crédito Imobiliário
-	InvestmentTypeLCA        InvestmentType = "LCA"         // Letra de Crédito do Agronegócio
-	InvestmentTypeStocks     InvestmentType = "STOCKS"      // Ações
-	InvestmentTypeFunds      InvestmentType = "FUNDS"       // Fundos de investimento
-	InvestmentTypeFII        InvestmentType = "FII"         // Fundos Imobiliários
-	InvestmentTypeCrypto     InvestmentType = "CRYPTO"      // Criptomoedas
-	InvestmentTypeTreasury   InvestmentType = "TREASURY"    // Tesouro Direto
-	InvestmentTypeOther      InvestmentType = "OTHER"       // Outros
-)
-
-// YieldType represents how the yield/return is calculated
-type YieldType string
-
-const (
-	YieldTypeFixed         YieldType = "FIXED"          // Taxa fixa (ex: 12% a.a.)
-	YieldTypeCDIPercentage YieldType = "CDI_PERCENTAGE" // Percentual do CDI (ex: 100% CDI)
-	YieldTypeIPCAPlus      YieldType = "IPCA_PLUS"      // IPCA + taxa (ex: IPCA + 5%)
-	YieldTypeVariable      YieldType = "VARIABLE"       // Taxa variável (ações, fundos, crypto)
-)
-
-func IsValidInvestmentType(investmentType InvestmentType) bool {
-	switch investmentType {
-	case InvestmentTypeSavingsBox, InvestmentTypeCDB, InvestmentTypeLCI,
-		InvestmentTypeLCA, InvestmentTypeStocks, InvestmentTypeFunds,
-		InvestmentTypeFII, InvestmentTypeCrypto, InvestmentTypeTreasury, InvestmentTypeOther:
-		return true
-	default:
-		return false
-	}
-}
-
-func IsValidYieldType(yieldType YieldType) bool {
-	switch yieldType {
-	case YieldTypeFixed, YieldTypeCDIPercentage, YieldTypeIPCAPlus, YieldTypeVariable:
-		return true
-	default:
-		return false
-	}
-}
+// ErrWriteAffectedNoRows is what a write that changed nothing means, and it is NOT
+// ErrNotFound. Handlers answer 400 for "you named an account that does not exist" —
+// correct for a read, wrong for a balance update, because the caller's request was
+// fine and this service failed. Sharing one value told n8n to stop retrying while a
+// transaction row sat written with a balance that never moved.
+var ErrWriteAffectedNoRows = errors.New("the bank account row was not there to write to")
 
 type BankAccount struct {
 	ID             string      `json:"id"`
@@ -73,9 +27,16 @@ type BankAccount struct {
 	Name           string      `json:"name"`
 	Type           AccountType `json:"type"`
 	InitialBalance float64     `json:"initialBalance"`
-	CurrentBalance float64     `json:"currentBalance"`
-	Currency       string      `json:"currency"`
-	IsActive       bool        `json:"isActive"`
+	// CurrentBalance is the stored balance. For a CREDIT CARD it is NOT the source
+	// of truth: what a card owes is derived from its bills on every read, by
+	// usecases.CardOutstanding, and that derived figure is what the read paths
+	// report here (negative for money owed). The stored column only ever moved
+	// when a bill was paid, so between bills it stood still while purchases
+	// happened — measured on one card: stored -455,70 against 371,50 really owed.
+	// Decided in issue #1277 (16/11/2026). Do not read it directly for a card.
+	CurrentBalance float64 `json:"currentBalance"`
+	Currency       string  `json:"currency"`
+	IsActive       bool    `json:"isActive"`
 
 	// Optional fields
 	BankName        *string  `json:"bankName,omitempty"`
@@ -90,7 +51,12 @@ type BankAccount struct {
 	DueDay          *int     `json:"dueDay,omitempty"`
 	ClosingDay      *int     `json:"closingDay,omitempty"`
 	LinkedAccountID *string  `json:"linkedAccountId,omitempty"`
-	DisplayOrder    *int     `json:"displayOrder,omitempty"`
+	// ProviderAccountID is this account's id at the data provider (Pluggy, via Banco
+	// MCP). It is how an imported statement line finds the account it belongs to.
+	// Without it the only alternatives are matching by name or by balance, and
+	// matching by value is what once deleted a legitimate entry.
+	ProviderAccountID *string `json:"providerAccountId,omitempty"`
+	DisplayOrder      *int    `json:"displayOrder,omitempty"`
 
 	// Investment-specific fields
 	InvestmentType *InvestmentType `json:"investmentType,omitempty"` // Type of investment product
@@ -152,6 +118,7 @@ func IsValidCurrency(currency string) bool {
 func isValidAccountType(accountType AccountType) bool {
 	switch accountType {
 	case AccountTypeChecking, AccountTypeSavings, AccountTypeInvestment,
+		AccountTypeLiability,
 		AccountTypeCreditCard, AccountTypeCash, AccountTypeExchange,
 		AccountTypeWallet, AccountTypeOther:
 		return true
@@ -193,254 +160,4 @@ func (ba *BankAccount) IsExchange() bool {
 // IsWallet returns true if the account is a crypto wallet
 func (ba *BankAccount) IsWallet() bool {
 	return ba.Type == AccountTypeWallet
-}
-
-// HasFixedMaturity returns true if the investment has a maturity date
-func (ba *BankAccount) HasFixedMaturity() bool {
-	return ba.MaturityDate != nil
-}
-
-// IsMatured returns true if the investment has passed its maturity date
-func (ba *BankAccount) IsMatured() bool {
-	if ba.MaturityDate == nil {
-		return false
-	}
-	return time.Now().After(*ba.MaturityDate)
-}
-
-// DaysToMaturity returns the number of days until maturity, or -1 if no maturity date
-func (ba *BankAccount) DaysToMaturity() int {
-	if ba.MaturityDate == nil {
-		return -1
-	}
-	duration := time.Until(*ba.MaturityDate)
-	if duration < 0 {
-		return 0
-	}
-	return int(duration.Hours() / 24)
-}
-
-// GetYieldDescription returns a human-readable description of the yield
-func (ba *BankAccount) GetYieldDescription() string {
-	if ba.YieldType == nil {
-		return ""
-	}
-
-	rate := float64(0)
-	if ba.YieldRate != nil {
-		rate = *ba.YieldRate
-	}
-
-	switch *ba.YieldType {
-	case YieldTypeFixed:
-		return formatRate(rate) + "% a.a."
-	case YieldTypeCDIPercentage:
-		return formatRate(rate) + "% do CDI"
-	case YieldTypeIPCAPlus:
-		return "IPCA + " + formatRate(rate) + "%"
-	case YieldTypeVariable:
-		return "Variável"
-	default:
-		return ""
-	}
-}
-
-func formatRate(rate float64) string {
-	if rate == float64(int(rate)) {
-		return fmt.Sprintf("%.0f", rate)
-	}
-	return fmt.Sprintf("%.2f", rate)
-}
-
-// CalculateReturn calculates the absolute return (current balance - initial balance)
-func (ba *BankAccount) CalculateReturn() float64 {
-	return ba.CurrentBalance - ba.InitialBalance
-}
-
-// CalculateReturnPercentage calculates the percentage return
-func (ba *BankAccount) CalculateReturnPercentage() float64 {
-	if ba.InitialBalance == 0 {
-		return 0
-	}
-	return (ba.CalculateReturn() / ba.InitialBalance) * 100
-}
-
-// SetInvestmentDetails sets investment-specific fields
-func (ba *BankAccount) SetInvestmentDetails(
-	investmentType *InvestmentType,
-	yieldType *YieldType,
-	yieldRate *float64,
-	maturityDate *time.Time,
-	broker *string,
-) error {
-	if ba.Type != AccountTypeInvestment {
-		return errors.New("investment details can only be set for investment accounts")
-	}
-
-	if investmentType != nil && !IsValidInvestmentType(*investmentType) {
-		return errors.New("invalid investment type")
-	}
-
-	if yieldType != nil && !IsValidYieldType(*yieldType) {
-		return errors.New("invalid yield type")
-	}
-
-	ba.InvestmentType = investmentType
-	ba.YieldType = yieldType
-	ba.YieldRate = yieldRate
-	ba.MaturityDate = maturityDate
-	ba.Broker = broker
-	ba.UpdatedAt = time.Now()
-
-	return nil
-}
-
-// RequiresLinking returns true if this account type should be linked to a source account
-func (ba *BankAccount) RequiresLinking() bool {
-	return ba.Type == AccountTypeInvestment || ba.Type == AccountTypeCreditCard
-}
-
-// IsValidLinkTarget returns true if this account can be used as a link target (source of funds)
-func (ba *BankAccount) IsValidLinkTarget() bool {
-	return ba.Type == AccountTypeChecking || ba.Type == AccountTypeSavings || ba.Type == AccountTypeCash || ba.Type == AccountTypeExchange || ba.Type == AccountTypeWallet
-}
-
-// IsLinked returns true if this account is linked to another account
-func (ba *BankAccount) IsLinked() bool {
-	return ba.LinkedAccountID != nil && *ba.LinkedAccountID != ""
-}
-
-// CanLinkToAccount validates if this account can be linked to the target account
-func (ba *BankAccount) CanLinkToAccount(target *BankAccount) bool {
-	if target == nil {
-		return false
-	}
-
-	// Only investment and credit card accounts can link
-	if !ba.RequiresLinking() {
-		return false
-	}
-
-	// Target must be a valid link target (checking, savings, or cash)
-	if !target.IsValidLinkTarget() {
-		return false
-	}
-
-	// Must be from the same profile
-	if ba.ProfileID != target.ProfileID {
-		return false
-	}
-
-	return true
-}
-
-// SetLinkedAccount links this account to a source account
-func (ba *BankAccount) SetLinkedAccount(target *BankAccount) error {
-	if !ba.CanLinkToAccount(target) {
-		if target == nil {
-			return errors.New("target account cannot be nil")
-		}
-		if !ba.RequiresLinking() {
-			return errors.New("only investment and credit card accounts can be linked")
-		}
-		if !target.IsValidLinkTarget() {
-			return errors.New("target must be a checking, savings, cash, exchange, or wallet account")
-		}
-		if ba.ProfileID != target.ProfileID {
-			return errors.New("accounts must belong to the same profile")
-		}
-		return errors.New("cannot link to the specified account")
-	}
-
-	ba.LinkedAccountID = &target.ID
-	ba.UpdatedAt = time.Now()
-	return nil
-}
-
-// ClearLinkedAccount removes the link to the source account
-func (ba *BankAccount) ClearLinkedAccount() {
-	ba.LinkedAccountID = nil
-	ba.UpdatedAt = time.Now()
-}
-
-// SupportsQuotas returns true if this investment type uses quotas/shares
-func (ba *BankAccount) SupportsQuotas() bool {
-	if ba.InvestmentType == nil {
-		return false
-	}
-	switch *ba.InvestmentType {
-	case InvestmentTypeStocks, InvestmentTypeFII, InvestmentTypeFunds, InvestmentTypeCrypto:
-		return true
-	default:
-		return false
-	}
-}
-
-// HasQuotas returns true if this account has quota information set
-func (ba *BankAccount) HasQuotas() bool {
-	return ba.NumberOfQuotas != nil && *ba.NumberOfQuotas > 0
-}
-
-// SetQuotasFromTotal sets the number of quotas and calculates the quota price from total value
-// Use this when you know the total invested and number of quotas
-func (ba *BankAccount) SetQuotasFromTotal(numberOfQuotas float64, totalValue float64) error {
-	if ba.Type != AccountTypeInvestment && ba.Type != AccountTypeExchange && ba.Type != AccountTypeWallet {
-		return errors.New("quotas can only be set for investment, exchange, or wallet accounts")
-	}
-	if numberOfQuotas <= 0 {
-		return errors.New("number of quotas must be greater than zero")
-	}
-	if totalValue < 0 {
-		return errors.New("total value cannot be negative")
-	}
-
-	quotaPrice := totalValue / numberOfQuotas
-
-	ba.NumberOfQuotas = &numberOfQuotas
-	ba.QuotaPrice = &quotaPrice
-	ba.InitialBalance = totalValue
-	ba.CurrentBalance = totalValue
-	ba.UpdatedAt = time.Now()
-
-	return nil
-}
-
-// SetQuotasFromPrice sets the number of quotas and quota price, calculating the total value
-// Use this when you know the price per quota and number of quotas
-func (ba *BankAccount) SetQuotasFromPrice(numberOfQuotas float64, pricePerQuota float64) error {
-	if ba.Type != AccountTypeInvestment && ba.Type != AccountTypeExchange && ba.Type != AccountTypeWallet {
-		return errors.New("quotas can only be set for investment, exchange, or wallet accounts")
-	}
-	if numberOfQuotas <= 0 {
-		return errors.New("number of quotas must be greater than zero")
-	}
-	if pricePerQuota < 0 {
-		return errors.New("quota price cannot be negative")
-	}
-
-	totalValue := numberOfQuotas * pricePerQuota
-
-	ba.NumberOfQuotas = &numberOfQuotas
-	ba.QuotaPrice = &pricePerQuota
-	ba.InitialBalance = totalValue
-	ba.CurrentBalance = totalValue
-	ba.UpdatedAt = time.Now()
-
-	return nil
-}
-
-// UpdateQuotaPrice updates the current quota price and recalculates the current balance
-func (ba *BankAccount) UpdateQuotaPrice(newPrice float64) error {
-	if !ba.HasQuotas() {
-		return errors.New("account does not have quotas set")
-	}
-	if newPrice < 0 {
-		return errors.New("quota price cannot be negative")
-	}
-
-	ba.QuotaPrice = &newPrice
-	ba.CurrentBalance = *ba.NumberOfQuotas * newPrice
-	ba.UpdatedAt = time.Now()
-
-	return nil
 }

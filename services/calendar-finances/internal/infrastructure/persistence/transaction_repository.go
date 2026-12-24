@@ -15,10 +15,10 @@ import (
 )
 
 type TransactionRepository struct {
-	db *sql.DB
+	db Querier
 }
 
-func NewTransactionRepository(db *sql.DB) *TransactionRepository {
+func NewTransactionRepository(db Querier) *TransactionRepository {
 	return &TransactionRepository{db: db}
 }
 
@@ -36,10 +36,11 @@ func (r *TransactionRepository) Create(txn *transaction.Transaction) (err error)
 		txn.UpdatedAt = txn.CreatedAt
 	}
 
-	sqlTx, err := r.db.Begin()
+	sc, err := beginScope(r.db)
 	if err != nil {
 		return err
 	}
+	sqlTx := sc
 
 	defer func() {
 		if p := recover(); p != nil {
@@ -56,14 +57,15 @@ func (r *TransactionRepository) Create(txn *transaction.Transaction) (err error)
 	insertQuery := `
 		INSERT INTO finance.transactions (
 			id, profile_id, bank_account_id, destination_account_id, category_id, invoice_id,
-			type, status, amount, currency, description, notes, cost_center, is_personal_reimbursement,
+			type, status, amount, currency, description, notes, cost_center, cost_center_id, is_personal_reimbursement,
 			occurred_on, due_on, reminder_on, recurrence_rule, installment_number, installment_total,
-			external_id, linked_transaction_id, created_at, updated_at
+			external_id, linked_transaction_id, created_at, updated_at, paid_invoice_id,
+			invoice_pinned
 		) VALUES (
 			$1, $2, $3, $4, $5, $6,
-			$7, $8, $9, $10, $11, $12, $13, $14,
-			$15, $16, $17, $18, $19, $20,
-			$21, $22, $23, $24
+			$7, $8, $9, $10, $11, $12, $13, $14, $15,
+			$16, $17, $18, $19, $20, $21,
+			$22, $23, $24, $25, $26, $27
 		)
 	`
 
@@ -86,6 +88,7 @@ func (r *TransactionRepository) Create(txn *transaction.Transaction) (err error)
 		nullableStringFromValue(description),
 		nullableString(txn.Notes),
 		nullableString(txn.CostCenter),
+		nullableString(txn.CostCenterID),
 		txn.IsPersonalReimbursement,
 		txn.OccurredOn,
 		nullableTime(txn.DueOn),
@@ -97,6 +100,8 @@ func (r *TransactionRepository) Create(txn *transaction.Transaction) (err error)
 		nullableString(txn.LinkedTransactionID),
 		txn.CreatedAt,
 		txn.UpdatedAt,
+		nullableString(txn.PaidInvoiceID),
+		txn.InvoicePinned,
 	)
 	if err != nil {
 		return err
@@ -146,9 +151,10 @@ func (r *TransactionRepository) Create(txn *transaction.Transaction) (err error)
 func (r *TransactionRepository) GetByID(id string) (*transaction.Transaction, error) {
 	query := `
 		SELECT id, profile_id, bank_account_id, destination_account_id, category_id, invoice_id,
-			type, status, amount, currency, description, notes, cost_center, is_personal_reimbursement,
+			type, status, amount, currency, description, notes, cost_center, cost_center_id, is_personal_reimbursement,
 			occurred_on, due_on, reminder_on, recurrence_rule, installment_number, installment_total,
-			external_id, linked_transaction_id, created_at, updated_at
+			external_id, linked_transaction_id, created_at, updated_at,
+			paid_invoice_id, invoice_pinned, reversed_at, reversal_reason, reversal_note, reversed_by
 		FROM finance.transactions
 		WHERE id = $1
 	`
@@ -173,9 +179,10 @@ func (r *TransactionRepository) List(filter transaction.ListFilter) ([]*transact
 
 	baseQuery := `
         SELECT id, profile_id, bank_account_id, destination_account_id, category_id, invoice_id,
-               type, status, amount, currency, description, notes, cost_center, is_personal_reimbursement,
+               type, status, amount, currency, description, notes, cost_center, cost_center_id, is_personal_reimbursement,
                occurred_on, due_on, reminder_on, recurrence_rule, installment_number, installment_total,
-               external_id, linked_transaction_id, created_at, updated_at
+               external_id, linked_transaction_id, created_at, updated_at,
+               paid_invoice_id, invoice_pinned, reversed_at, reversal_reason, reversal_note, reversed_by
         FROM finance.transactions
         WHERE profile_id = $1`
 
@@ -208,7 +215,19 @@ func (r *TransactionRepository) List(filter transaction.ListFilter) ([]*transact
 			addCondition("invoice_id", "=", trimmed)
 		}
 	}
+	if filter.CostCenterID != nil {
+		trimmed := strings.TrimSpace(*filter.CostCenterID)
+		if trimmed != "" {
+			addCondition("cost_center_id", "=", trimmed)
+		}
+	}
 
+	// A reversed row is not a transaction any more; showing it by default is how the
+	// next reconciliation finds it on the system side as "extra" and goes hunting the
+	// very phantom this feature exists to prevent. The audit view asks for it.
+	if !filter.IncludeReversed {
+		conditions = append(conditions, "status <> 'REVERSED'")
+	}
 	if filter.Status != nil {
 		addCondition("status", "=", *filter.Status)
 	}
@@ -297,6 +316,17 @@ func (r *TransactionRepository) Count(filter transaction.ListFilter) (int, error
 			conditions = append(conditions, addCondition("invoice_id", "=", trimmed))
 		}
 	}
+	if filter.CostCenterID != nil {
+		if trimmed := strings.TrimSpace(*filter.CostCenterID); trimmed != "" {
+			conditions = append(conditions, addCondition("cost_center_id", "=", trimmed))
+		}
+	}
+	// The same rule List applies, or the page says "showing 20 of 23" while listing
+	// twenty — and on a reconciliation screen an unexplained three is exactly what
+	// sends someone hunting a phantom.
+	if !filter.IncludeReversed {
+		conditions = append(conditions, "status <> 'REVERSED'")
+	}
 	if filter.Status != nil {
 		conditions = append(conditions, addCondition("status", "=", *filter.Status))
 	}
@@ -334,6 +364,7 @@ func scanTransaction(scanner transactionScanner) (*transaction.Transaction, erro
 		description         sql.NullString
 		notes               sql.NullString
 		costCenter          sql.NullString
+		costCenterID        sql.NullString
 		dueOn               sql.NullTime
 		reminderOn          sql.NullTime
 		recurrence          sql.NullString
@@ -341,6 +372,11 @@ func scanTransaction(scanner transactionScanner) (*transaction.Transaction, erro
 		installmentTotal    sql.NullInt64
 		externalID          sql.NullString
 		linkedTransactionID sql.NullString
+		paidInvoiceID       sql.NullString
+		reversedAt          sql.NullTime
+		reversalReason      sql.NullString
+		reversalNote        sql.NullString
+		reversedBy          sql.NullString
 	)
 
 	err := scanner.Scan(
@@ -357,6 +393,7 @@ func scanTransaction(scanner transactionScanner) (*transaction.Transaction, erro
 		&description,
 		&notes,
 		&costCenter,
+		&costCenterID,
 		&tx.IsPersonalReimbursement,
 		&tx.OccurredOn,
 		&dueOn,
@@ -368,12 +405,40 @@ func scanTransaction(scanner transactionScanner) (*transaction.Transaction, erro
 		&linkedTransactionID,
 		&tx.CreatedAt,
 		&tx.UpdatedAt,
+		&paidInvoiceID,
+		&tx.InvoicePinned,
+		&reversedAt,
+		&reversalReason,
+		&reversalNote,
+		&reversedBy,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, transaction.ErrNotFound
 		}
 		return nil, err
+	}
+
+	// Written and never read is not a record, it is a rumour. These five columns were
+	// on the INSERT and on no SELECT, so the invoice a payment settles came back nil
+	// on every load — which silently disabled the invariant built on it — and the
+	// answer to "who reversed this, and why" was reachable only through psql.
+	if paidInvoiceID.Valid {
+		tx.PaidInvoiceID = &paidInvoiceID.String
+	}
+	if reversedAt.Valid {
+		at := reversedAt.Time
+		tx.ReversedAt = &at
+	}
+	if reversalReason.Valid {
+		reason := transaction.ReversalReason(reversalReason.String)
+		tx.ReversalReason = &reason
+	}
+	if reversalNote.Valid {
+		tx.ReversalNote = &reversalNote.String
+	}
+	if reversedBy.Valid {
+		tx.ReversedBy = &reversedBy.String
 	}
 
 	if destination.Valid {
@@ -394,6 +459,10 @@ func scanTransaction(scanner transactionScanner) (*transaction.Transaction, erro
 	if notes.Valid {
 		s := notes.String
 		tx.Notes = &s
+	}
+	if costCenterID.Valid {
+		value := costCenterID.String
+		tx.CostCenterID = &value
 	}
 	if costCenter.Valid {
 		s := costCenter.String
@@ -439,10 +508,11 @@ func (r *TransactionRepository) Update(txn *transaction.Transaction) (err error)
 		return errors.New("transaction is nil")
 	}
 
-	sqlTx, err := r.db.Begin()
+	sc, err := beginScope(r.db)
 	if err != nil {
 		return err
 	}
+	sqlTx := sc
 
 	defer func() {
 		if p := recover(); p != nil {
@@ -469,15 +539,23 @@ func (r *TransactionRepository) Update(txn *transaction.Transaction) (err error)
 			description = $10,
 			notes = $11,
 			cost_center = $12,
-			is_personal_reimbursement = $13,
-			occurred_on = $14,
-			due_on = $15,
-			reminder_on = $16,
-			recurrence_rule = $17,
-			installment_number = $18,
-			installment_total = $19,
-			external_id = $20,
-			linked_transaction_id = $21,
+			cost_center_id = $13,
+			is_personal_reimbursement = $14,
+			occurred_on = $15,
+			due_on = $16,
+			reminder_on = $17,
+			recurrence_rule = $18,
+			installment_number = $19,
+			installment_total = $20,
+			external_id = $21,
+			linked_transaction_id = $22,
+			invoice_pinned = $23,
+			-- paid_invoice_id was in the INSERT, in every SELECT and in the scan, and
+			-- missing from here. A row could therefore be CREATED as the payment of a
+			-- bill and never MARKED as one afterwards: the update silently dropped the
+			-- column, the route that sets it returned 204, and the bill it was meant to
+			-- settle went from PAID to CLOSED with nothing recorded as paid.
+			paid_invoice_id = $24,
 			updated_at = NOW()
 		WHERE id = $1
 	`
@@ -495,6 +573,7 @@ func (r *TransactionRepository) Update(txn *transaction.Transaction) (err error)
 		nullableStringFromValue(txn.Description),
 		nullableString(txn.Notes),
 		nullableString(txn.CostCenter),
+		nullableString(txn.CostCenterID),
 		txn.IsPersonalReimbursement,
 		txn.OccurredOn,
 		nullableTime(txn.DueOn),
@@ -504,6 +583,8 @@ func (r *TransactionRepository) Update(txn *transaction.Transaction) (err error)
 		nullableInt(txn.InstallmentTotal),
 		nullableString(txn.ExternalID),
 		nullableString(txn.LinkedTransactionID),
+		txn.InvoicePinned,
+		nullableString(txn.PaidInvoiceID),
 	)
 	if err != nil {
 		return err
@@ -575,7 +656,9 @@ func (r *TransactionRepository) UpdateStatus(id string, status transaction.Statu
             occurred_on = $3,
             notes = $4,
             updated_at = NOW()
-        WHERE id = $1
+        -- REVERSED is terminal in the database too, not only in Go: two concurrent
+		-- clients, one reversing and one confirming, both pass the domain check.
+		WHERE id = $1 AND status <> 'REVERSED'
     `
 
 	result, err := r.db.Exec(query, id, status, occurredOn, nullableString(notes))
@@ -592,6 +675,156 @@ func (r *TransactionRepository) UpdateStatus(id string, status transaction.Statu
 	}
 
 	return nil
+}
+
+// SumLivePaymentsByInvoiceID totals the payments that still name this invoice.
+//
+// Only CONFIRMED counts: a planned payment has not moved money, and a reversed or
+// cancelled one has moved it back.
+func (r *TransactionRepository) SumLivePaymentsByInvoiceID(invoiceID string) (float64, error) {
+	var total sql.NullFloat64
+	err := r.db.QueryRow(`
+		SELECT COALESCE(SUM(amount), 0)
+		FROM finance.transactions
+		WHERE paid_invoice_id = $1 AND status = 'CONFIRMED'
+	`, invoiceID).Scan(&total)
+	if err != nil {
+		return 0, err
+	}
+	return total.Float64, nil
+}
+
+// CancelStatus persists a cancellation together with why and who.
+//
+// It exists because UpdateStatus writes status, date and notes and nothing else: a
+// cancellation went through it carrying ReversedAt, ReversalReason and ReversedBy set
+// by the domain, and none of the three reached the database. The requirement at the
+// door was real; the record behind it was not.
+func (r *TransactionRepository) CancelStatus(txn *transaction.Transaction, occurredOn time.Time) error {
+	result, err := r.db.Exec(`
+		UPDATE finance.transactions
+		SET status = $2, occurred_on = $3, notes = $4,
+		    reversed_at = $5, reversal_reason = $6, reversal_note = $7, reversed_by = $8,
+		    updated_at = NOW()
+		-- REVERSED is terminal in the database too: two concurrent clients, one
+		-- reversing and one cancelling, both pass the domain check.
+		WHERE id = $1 AND status <> 'REVERSED'
+	`, txn.ID, string(txn.Status), occurredOn, nullableString(txn.Notes),
+		txn.ReversedAt, txn.ReversalReason, txn.ReversalNote, txn.ReversedBy)
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return transaction.ErrNotFound
+	}
+	return nil
+}
+
+// DeleteMany removes several transactions in a single database transaction, so a
+// linked pair can never end up half-removed. Every id must exist: if one is already
+// gone the whole thing rolls back, which is safer than silently deleting the rest.
+func (r *TransactionRepository) DeleteMany(ids []string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+
+	sc, err := beginScope(r.db)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = sc.Rollback() }()
+	tx := sc
+
+	for _, id := range ids {
+		result, err := tx.Exec(`DELETE FROM finance.transactions WHERE id = $1`, id)
+		if err != nil {
+			return err
+		}
+		affected, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if affected == 0 {
+			return transaction.ErrNotFound
+		}
+	}
+
+	return sc.Commit()
+}
+
+func (r *TransactionRepository) ReverseMany(txns []*transaction.Transaction) error {
+	if len(txns) == 0 {
+		return nil
+	}
+
+	sc, err := beginScope(r.db)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = sc.Rollback() }()
+	tx := sc
+
+	for _, t := range txns {
+		result, err := tx.Exec(`
+			UPDATE finance.transactions
+			SET status = $2, reversed_at = $3, reversal_reason = $4,
+			    reversal_note = $5, reversed_by = $6, updated_at = NOW()
+			-- The guard belongs to the UPDATE, not only to the Go check above: two
+			-- concurrent reversals both read CONFIRMED and both pass it.
+			WHERE id = $1 AND status <> 'REVERSED'
+		`, t.ID, string(t.Status), t.ReversedAt, t.ReversalReason, t.ReversalNote, t.ReversedBy)
+		if err != nil {
+			return err
+		}
+		affected, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if affected == 0 {
+			return transaction.ErrAlreadyReversed
+		}
+	}
+
+	// A statement line matched against a reversed entry asserts a check against
+	// something that no longer counts. Detecting it later is not enough: until the
+	// next invariant run the line reads MATCHED, so it drops out of the pending
+	// report and nobody looks at it — the invisible-but-wrong failure mode that
+	// hiding reversed rows from the default listing just removed elsewhere.
+	//
+	// It crosses aggregates deliberately: inside this transaction the undo is atomic,
+	// and at this size atomicity is worth more than layer purity.
+	for _, t := range txns {
+		// Soft-undo, so the cause survives. A plain status flip left whoever
+		// reconciles next seeing a line return to pending with no explanation —
+		// the same gap the revisions table exists to close for value changes.
+		if _, err := tx.Exec(`
+			UPDATE finance.reconciliation_matches
+			SET unmatched_at = NOW(), unmatched_reason = 'TRANSACTION_REVERSED'
+			WHERE transaction_id = $1 AND unmatched_at IS NULL
+		`, t.ID); err != nil {
+			return err
+		}
+		// The line goes back to pending only when nothing else still covers it: with
+		// N:N matches, one entry being reversed does not necessarily leave the line
+		// uncovered.
+		if _, err := tx.Exec(`
+			UPDATE finance.bank_statement_lines l
+			SET status = 'UNMATCHED', updated_at = NOW()
+			WHERE l.status = 'MATCHED'
+			  AND EXISTS (SELECT 1 FROM finance.reconciliation_matches m
+			              WHERE m.line_id = l.id AND m.transaction_id = $1)
+			  AND NOT EXISTS (SELECT 1 FROM finance.reconciliation_matches m
+			                  WHERE m.line_id = l.id AND m.unmatched_at IS NULL)
+		`, t.ID); err != nil {
+			return err
+		}
+	}
+
+	return sc.Commit()
 }
 
 func (r *TransactionRepository) Delete(id string) error {
@@ -797,15 +1030,23 @@ func round2(value float64) float64 {
 }
 
 // SumByInvoiceID returns the sum of all transaction amounts for a given invoice
+// An invoice total is charges minus credits. A refund is credited back onto the
+// card and carries the same invoice_id as the purchase it reverses, so summing
+// every row's amount made a refund raise the bill it was cancelling out.
+// EXPENSE and TRANSFER charge the card; INCOME credits it.
 func (r *TransactionRepository) SumByInvoiceID(invoiceID string) (float64, error) {
 	if strings.TrimSpace(invoiceID) == "" {
 		return 0, errors.New("invoiceID is required")
 	}
 
 	query := `
-		SELECT COALESCE(SUM(amount), 0)
+		SELECT COALESCE(SUM(CASE WHEN type = 'INCOME' THEN -amount ELSE amount END), 0)
 		FROM finance.transactions
-		WHERE invoice_id = $1 AND status != 'CANCELLED'
+		-- REVERSED must be excluded here as much as CANCELLED. A reversed card
+		-- purchase that still counts makes the invoice claim a debt with no
+		-- counterpart, and the recalculation that runs right after a reversal would
+		-- rewrite the invoice total with the reversed line still in it.
+		WHERE invoice_id = $1 AND status NOT IN ('CANCELLED', 'REVERSED')
 	`
 
 	var total float64
@@ -824,7 +1065,7 @@ func (r *TransactionRepository) SumByInvoiceIDByStatus(invoiceID string, status 
 	}
 
 	query := `
-		SELECT COALESCE(SUM(amount), 0)
+		SELECT COALESCE(SUM(CASE WHEN type = 'INCOME' THEN -amount ELSE amount END), 0)
 		FROM finance.transactions
 		WHERE invoice_id = $1 AND status = $2
 	`
@@ -842,9 +1083,10 @@ func (r *TransactionRepository) SumByInvoiceIDByStatus(invoiceID string, status 
 func (r *TransactionRepository) FindByExternalID(externalID string) (*transaction.Transaction, error) {
 	query := `
 		SELECT id, profile_id, bank_account_id, destination_account_id, category_id, invoice_id,
-			type, status, amount, currency, description, notes, cost_center, is_personal_reimbursement,
+			type, status, amount, currency, description, notes, cost_center, cost_center_id, is_personal_reimbursement,
 			occurred_on, due_on, reminder_on, recurrence_rule, installment_number, installment_total,
-			external_id, linked_transaction_id, created_at, updated_at
+			external_id, linked_transaction_id, created_at, updated_at,
+			paid_invoice_id, invoice_pinned, reversed_at, reversal_reason, reversal_note, reversed_by
 		FROM finance.transactions
 		WHERE external_id = $1
 	`

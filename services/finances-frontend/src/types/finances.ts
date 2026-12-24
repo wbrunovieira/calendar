@@ -28,6 +28,10 @@ export type AccountType =
   | 'CASH'
   | 'EXCHANGE'
   | 'WALLET'
+  /** A debt that is not a credit card: a loan, money owed to someone. Balance
+   *  is stored NEGATIVE. The API has always returned it; this union did not
+   *  list it, so these accounts were grouped by whatever the fallback was. */
+  | 'LIABILITY'
   | 'OTHER';
 
 export type InvestmentType =
@@ -289,7 +293,13 @@ export interface RecurringTransaction {
   recurrenceRule: string;
   startOn: string;
   endOn?: string;
+  /** The stored date the backend generator keys off. Can be in the PAST: that
+   *  means the turn passed and nothing was generated yet (overdue). */
   nextOccurrence: string;
+  /** The next date the recurrence RULE produces, counted from today. Use this
+   *  to project forward; use nextOccurrence to know the real state. Absent when
+   *  the rule yields nothing (paused, cancelled, ended). */
+  nextByRule?: string;
   status: RecurringStatus;
   reviewOn?: string;
   notes?: string;
@@ -340,7 +350,13 @@ export interface BudgetSummaryItem {
   remaining: number;
 }
 
-export type InvoiceStatus = 'OPEN' | 'CLOSED' | 'PAID';
+/**
+ * REFINANCED means the bank cleared the balance and charged it again as future
+ * instalments. The bill is settled and nothing was paid — a distinction the UI
+ * has to keep, because the instalments are separate transactions and showing the
+ * debt in both places counts it twice.
+ */
+export type InvoiceStatus = 'OPEN' | 'CLOSED' | 'PAID' | 'PARTIALLY_PAID' | 'REFINANCED';
 
 export interface Invoice {
   id: string;
@@ -355,6 +371,13 @@ export interface Invoice {
   status: InvoiceStatus;
   paidAt?: string;
   paidAmount?: number;
+  /** What is still owed. Derived by the API on every read, never stored. */
+  amountRemaining?: number;
+  /** The credit the bank posted when it converted this bill into instalments. */
+  refinancedBy?: string;
+  refinancedAt?: string;
+  /** What the bill owed at the moment of conversion. */
+  refinancedAmount?: number;
   createdAt: string;
   updatedAt: string;
 }

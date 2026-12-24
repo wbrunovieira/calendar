@@ -101,7 +101,7 @@ func TestRecalculateBalance_OutgoingTransfer_DebitsSource(t *testing.T) {
 	}
 
 	uc := NewRecalculateBalanceUseCase(accountRepo, txRepo, nil)
-	result, err := uc.Execute(caixinhaID)
+	result, err := uc.Refresh(caixinhaID)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -132,7 +132,7 @@ func TestRecalculateBalance_IncomingTransfer_CreditsDestination(t *testing.T) {
 	}
 
 	uc := NewRecalculateBalanceUseCase(accountRepo, txRepo, nil)
-	result, err := uc.Execute(contaID)
+	result, err := uc.Refresh(contaID)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -160,7 +160,7 @@ func TestRecalculateBalance_PlannedTransfer_DoesNotAffectBalance(t *testing.T) {
 	}
 
 	uc := NewRecalculateBalanceUseCase(accountRepo, txRepo, nil)
-	result, err := uc.Execute(caixinhaID)
+	result, err := uc.Refresh(caixinhaID)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -171,7 +171,9 @@ func TestRecalculateBalance_PlannedTransfer_DoesNotAffectBalance(t *testing.T) {
 }
 
 // Given: caixinha with R$0 initial, received R$26000 deposit, earned R$307.82,
-//        spent R$4000 (expense), sent R$600+R$1000+R$550+R$3000 (transfers out)
+//
+//	spent R$4000 (expense), sent R$600+R$1000+R$550+R$3000 (transfers out)
+//
 // When: recalculate balance
 // Then: new balance = 0 + 26000 + 307.82 - 4000 - 5150 = 17157.82
 func TestRecalculateBalance_MixedTransactions_CaixinhaScenario(t *testing.T) {
@@ -184,18 +186,18 @@ func TestRecalculateBalance_MixedTransactions_CaixinhaScenario(t *testing.T) {
 
 	txRepo := &fakeTransactionRepo{
 		created: []*transaction.Transaction{
-			confirmedTransfer(depositSourceID, caixinhaID, 26000),  // incoming
-			confirmedIncome(caixinhaID, 307.82),                    // rendimento
-			confirmedExpense(caixinhaID, 4000),                     // resgate via despesa
-			confirmedTransfer(caixinhaID, "dest1", 600),            // outgoing
-			confirmedTransfer(caixinhaID, "dest2", 1000),           // outgoing
-			confirmedTransfer(caixinhaID, "dest3", 550),            // outgoing
-			confirmedTransfer(caixinhaID, "dest4", 3000),           // outgoing (hoje)
+			confirmedTransfer(depositSourceID, caixinhaID, 26000), // incoming
+			confirmedIncome(caixinhaID, 307.82),                   // rendimento
+			confirmedExpense(caixinhaID, 4000),                    // resgate via despesa
+			confirmedTransfer(caixinhaID, "dest1", 600),           // outgoing
+			confirmedTransfer(caixinhaID, "dest2", 1000),          // outgoing
+			confirmedTransfer(caixinhaID, "dest3", 550),           // outgoing
+			confirmedTransfer(caixinhaID, "dest4", 3000),          // outgoing (hoje)
 		},
 	}
 
 	uc := NewRecalculateBalanceUseCase(accountRepo, txRepo, nil)
-	result, err := uc.Execute(caixinhaID)
+	result, err := uc.Refresh(caixinhaID)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -223,12 +225,12 @@ func TestRecalculateBalance_ReportsOldAndNewBalance(t *testing.T) {
 	}
 
 	uc := NewRecalculateBalanceUseCase(accountRepo, txRepo, nil)
-	_, err := uc.Execute("wrong-id")
+	_, err := uc.Refresh("wrong-id")
 	if err == nil {
 		t.Fatal("expected error for unknown account, got nil")
 	}
 	// now test the real account
-	result2, err := uc.Execute(accountID)
+	result2, err := uc.Refresh(accountID)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -242,7 +244,9 @@ func TestRecalculateBalance_ReportsOldAndNewBalance(t *testing.T) {
 }
 
 // Given: account with initial=0, one retroactive income of R$100 added AFTER a checkpoint was created
-//        (checkpoint has closing_balance=1000 but doesn't know about the retroactive income)
+//
+//	(checkpoint has closing_balance=1000 but doesn't know about the retroactive income)
+//
 // When: recalculate
 // Then: new balance = 100 (initialBalance + all confirmed txns), NOT 1000 (stale checkpoint)
 func TestRecalculateBalance_StaleCheckpoint_MustBeIgnoredAndUseDirectCalculation(t *testing.T) {
@@ -276,7 +280,7 @@ func TestRecalculateBalance_StaleCheckpoint_MustBeIgnoredAndUseDirectCalculation
 	checkpointRepo := &fakeCheckpointRepo{latest: staleCheckpoint}
 
 	uc := NewRecalculateBalanceUseCase(accountRepo, txRepo, checkpointRepo)
-	result, err := uc.Execute(accountID)
+	result, err := uc.Refresh(accountID)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -296,7 +300,7 @@ func TestRecalculateBalance_AccountNotFound_ReturnsError(t *testing.T) {
 	txRepo := &fakeTransactionRepo{}
 
 	uc := NewRecalculateBalanceUseCase(accountRepo, txRepo, nil)
-	_, err := uc.Execute("non-existent")
+	_, err := uc.Refresh("non-existent")
 	if err == nil {
 		t.Fatal("expected error for non-existent account, got nil")
 	}

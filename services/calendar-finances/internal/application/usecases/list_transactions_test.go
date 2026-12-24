@@ -442,3 +442,33 @@ func TestListTransactions_FilterByInvoiceID_ShouldReturnOnlyMatchingInvoice(t *t
 		t.Errorf("expected tx-a, got %s", result.Items[0].ID)
 	}
 }
+
+func (r *FakeTransactionRepository) DeleteMany(ids []string) error {
+	for _, id := range ids {
+		if err := r.Delete(id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *FakeTransactionRepository) ReverseMany(txns []*transaction.Transaction) error {
+	for _, t := range txns {
+		if err := r.Update(t); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// CancelStatus mirrors the real repository: a cancellation keeps its motive and its
+// actor. A fake that dropped them would let the use case pass while production
+// recorded nothing — which is exactly how the gap it covers went unnoticed.
+func (f *FakeTransactionRepository) CancelStatus(txn *transaction.Transaction, occurredOn time.Time) error {
+	txn.OccurredOn = occurredOn
+	return nil
+}
+
+func (f *FakeTransactionRepository) SumLivePaymentsByInvoiceID(string) (float64, error) {
+	return 0, nil
+}

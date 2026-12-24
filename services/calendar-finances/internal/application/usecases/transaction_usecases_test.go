@@ -2,6 +2,8 @@ package usecases
 
 import (
 	"errors"
+	"math"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -36,14 +38,41 @@ type fakeAccountRepo struct {
 	updateCalled  bool
 	lastUpdatedID string
 	updateCount   int
+	// updateErr stands in for an account that can be READ but not WRITTEN. It is
+	// how a test reaches the paths that fail AFTER a transaction row is already
+	// committed — the paths where a guarantee is easiest to drop, because the happy
+	// path proves nothing about them.
+	updateErr error
 }
 
 func (f *fakeAccountRepo) Create(*bankaccount.BankAccount) error { return nil }
-func (f *fakeAccountRepo) FindByProfileID(string) ([]*bankaccount.BankAccount, error) {
-	return nil, nil
+
+// Returns the seeded accounts of that profile. It used to answer nil — the same
+// defect the note on FindAll just below describes: a test exercising a read path
+// through this method examined nothing and passed on an empty list.
+func (f *fakeAccountRepo) FindByProfileID(profileID string) ([]*bankaccount.BankAccount, error) {
+	out := make([]*bankaccount.BankAccount, 0, len(f.accounts))
+	for _, a := range f.accounts {
+		if a.ProfileID == profileID {
+			out = append(out, a)
+		}
+	}
+	return out, nil
 }
-func (f *fakeAccountRepo) FindAll() ([]*bankaccount.BankAccount, error) { return nil, nil }
+
+// Returns what was seeded. A fake that answers nil to FindAll makes any
+// whole-ledger check silently examine nothing and report OK.
+func (f *fakeAccountRepo) FindAll() ([]*bankaccount.BankAccount, error) {
+	out := make([]*bankaccount.BankAccount, 0, len(f.accounts))
+	for _, a := range f.accounts {
+		out = append(out, a)
+	}
+	return out, nil
+}
 func (f *fakeAccountRepo) Update(acc *bankaccount.BankAccount) error {
+	if f.updateErr != nil {
+		return f.updateErr
+	}
 	f.updateCalled = true
 	f.lastUpdatedID = acc.ID
 	f.updateCount++
@@ -53,13 +82,17 @@ func (f *fakeAccountRepo) Update(acc *bankaccount.BankAccount) error {
 	}
 	return nil
 }
-func (f *fakeAccountRepo) Delete(string) error                                    { return nil }
+func (f *fakeAccountRepo) Delete(string) error                                        { return nil }
 func (f *fakeAccountRepo) UpdateDisplayOrders([]bankaccount.DisplayOrderUpdate) error { return nil }
 func (f *fakeAccountRepo) FindByID(id string) (*bankaccount.BankAccount, error) {
 	if acc, ok := f.accounts[id]; ok {
 		return acc, nil
 	}
-	return nil, errors.New("not found")
+	// The repository's own value, not a look-alike. Returning a different error with
+	// the same text is what made errors.Is false everywhere and let a missing account
+	// travel as "the service failed" — the exact fiction this branch already fixed
+	// once, still alive in the fake that stands in for the fixed code.
+	return nil, bankaccount.ErrNotFound
 }
 
 type fakeCategoryRepo struct {
@@ -99,7 +132,16 @@ func (f *fakeCategoryRepo) GetDescendantIDs(id string) ([]string, error) {
 func strPtr(s string) *string { return &s }
 
 type fakeTransactionRepo struct {
-	created []*transaction.Transaction
+	created    []*transaction.Transaction
+	getByIDErr error
+	// updates counts writes, so a dry run can be asserted to have written nothing
+	// rather than merely to have left the values it happened to check unchanged.
+	updates int
+	// updateErrFor fails the write for named rows only. A use case that writes two
+	// rows in sequence has a window between them, and a blanket error cannot reach
+	// it: failing the first write means the second never runs, and the window never
+	// opens. Keyed by id so a test can fail precisely the second one.
+	updateErrFor map[string]error
 }
 
 func (f *fakeTransactionRepo) Create(tx *transaction.Transaction) error {
@@ -108,38 +150,181 @@ func (f *fakeTransactionRepo) Create(tx *transaction.Transaction) error {
 }
 
 func (f *fakeTransactionRepo) GetByID(id string) (*transaction.Transaction, error) {
+	if f.getByIDErr != nil {
+		return nil, f.getByIDErr
+	}
 	for _, tx := range f.created {
 		if tx.ID == id {
-			return tx, nil
+			// A COPY, like a row read out of Postgres. Handing back the stored
+			// pointer made every mutation a use case performed persist whether or
+			// not Update was called -- and persist columns the UPDATE statement does
+			// not write. A column missing from that statement therefore looked like
+			// a working feature in every test here.
+			loaded := *tx
+			return &loaded, nil
 		}
 	}
-	return nil, errors.New("not found")
+	// The repository's own signal. A look-alike error made "it was deleted"
+	// indistinguishable from "the database is down", which are opposite answers.
+	return nil, transaction.ErrNotFound
 }
 
+// List HONOURS the filter, because a fake that ignores it lies about the only thing
+// the caller is relying on.
+//
+// It returned everything for a long time, and that is how a reconciler shipped asking
+// for one account's entries while the real repository would have answered with a
+// narrower set: the payment leg of a card bill lives on the CHECKING account and only
+// points at the card, so it never appeared. The test passed anyway. That was the fifth
+// time in this codebase that a fake diverging from production hid a real defect.
 func (f *fakeTransactionRepo) List(filter transaction.ListFilter) ([]*transaction.Transaction, error) {
-	return f.created, nil
+	// The real List refuses an empty profile rather than returning every profile's
+	// entries. A fake that answers anyway lets a caller drop the profile filter and
+	// still pass — with another profile's money in the candidate set.
+	if strings.TrimSpace(filter.ProfileID) == "" {
+		return nil, errors.New("profileID is required")
+	}
+	out := []*transaction.Transaction{}
+	for _, tx := range f.created {
+		if tx.ProfileID != filter.ProfileID {
+			continue
+		}
+		if filter.BankAccountID != nil && *filter.BankAccountID != "" {
+			onAccount := tx.BankAccountID == *filter.BankAccountID
+			asDestination := filter.IncludeAsDestination &&
+				tx.DestinationAccountID != nil && *tx.DestinationAccountID == *filter.BankAccountID
+			if !onAccount && !asDestination {
+				continue
+			}
+		}
+		if !filter.IncludeReversed && tx.Status == transaction.StatusReversed {
+			continue
+		}
+		if filter.Status != nil && tx.Status != *filter.Status {
+			continue
+		}
+		out = append(out, tx)
+	}
+	// The real query is ORDER BY occurred_on DESC, created_at DESC. Order decides which
+	// candidate is named first when a line has several, and a fake in insertion order
+	// agrees with a reconciler that would answer differently in production.
+	sort.SliceStable(out, func(i, j int) bool {
+		return out[i].OccurredOn.After(out[j].OccurredOn)
+	})
+	return out, nil
+}
+
+// Mirrors the repository's UPDATE, which writes a FIXED column list: whatever is
+// outside that list keeps its stored value however the caller mutated the struct.
+// Replacing the whole row here made the fake persist columns the SQL did not, so a
+// column missing from the UPDATE statement looked like a working feature.
+var txUpdateWrites = []string{
+	"bank_account_id", "destination_account_id", "category_id", "invoice_id", "type",
+	"status", "amount", "currency", "description", "notes", "cost_center",
+	"cost_center_id", "is_personal_reimbursement", "occurred_on", "due_on",
+	"reminder_on", "recurrence_rule", "installment_number", "installment_total",
+	"external_id", "linked_transaction_id", "invoice_pinned", "paid_invoice_id",
 }
 
 func (f *fakeTransactionRepo) Update(tx *transaction.Transaction) error {
-	for i, existing := range f.created {
-		if existing.ID == tx.ID {
-			f.created[i] = tx
-			return nil
-		}
+	if err, ok := f.updateErrFor[tx.ID]; ok {
+		return err
 	}
-	return errors.New("not found")
+	f.updates++
+	for i, existing := range f.created {
+		if existing.ID != tx.ID {
+			continue
+		}
+		stored := *existing
+		for _, col := range txUpdateWrites {
+			applyTxColumn(&stored, tx, col)
+		}
+		f.created[i] = &stored
+		return nil
+	}
+	// The repository's own signal, so a caller that maps "gone" to 404 and a failure
+	// to 500 is tested doing it.
+	return transaction.ErrNotFound
+}
+
+func applyTxColumn(dst, src *transaction.Transaction, col string) {
+	switch col {
+	case "bank_account_id":
+		dst.BankAccountID = src.BankAccountID
+	case "destination_account_id":
+		dst.DestinationAccountID = src.DestinationAccountID
+	case "category_id":
+		dst.CategoryID = src.CategoryID
+	case "invoice_id":
+		dst.InvoiceID = src.InvoiceID
+	case "type":
+		dst.Type = src.Type
+	case "status":
+		dst.Status = src.Status
+	case "amount":
+		dst.Amount = src.Amount
+	case "currency":
+		dst.Currency = src.Currency
+	case "description":
+		dst.Description = src.Description
+	case "notes":
+		dst.Notes = src.Notes
+	case "cost_center":
+		dst.CostCenter = src.CostCenter
+	case "cost_center_id":
+		dst.CostCenterID = src.CostCenterID
+	case "is_personal_reimbursement":
+		dst.IsPersonalReimbursement = src.IsPersonalReimbursement
+	case "occurred_on":
+		dst.OccurredOn = src.OccurredOn
+	case "due_on":
+		dst.DueOn = src.DueOn
+	case "reminder_on":
+		dst.ReminderOn = src.ReminderOn
+	case "recurrence_rule":
+		dst.RecurrenceRule = src.RecurrenceRule
+	case "installment_number":
+		dst.InstallmentNumber = src.InstallmentNumber
+	case "installment_total":
+		dst.InstallmentTotal = src.InstallmentTotal
+	case "external_id":
+		dst.ExternalID = src.ExternalID
+	case "linked_transaction_id":
+		dst.LinkedTransactionID = src.LinkedTransactionID
+	case "invoice_pinned":
+		dst.InvoicePinned = src.InvoicePinned
+	case "paid_invoice_id":
+		dst.PaidInvoiceID = src.PaidInvoiceID
+	default:
+		panic("unknown column in txUpdateWrites: " + col)
+	}
 }
 
 func (f *fakeTransactionRepo) UpdateStatus(id string, status transaction.Status, occurredOn time.Time, notes *string) error {
-	for _, tx := range f.created {
-		if tx.ID == id {
-			tx.Status = status
-			tx.OccurredOn = occurredOn
-			tx.UpdatedAt = time.Now()
-			return nil
-		}
+	if err, ok := f.updateErrFor[id]; ok {
+		return err
 	}
-	return errors.New("not found")
+	for _, tx := range f.created {
+		if tx.ID != id {
+			continue
+		}
+		// REVERSED is terminal in the real statement's WHERE clause, which then
+		// reports no rows affected. Without it here a use case could be tested
+		// moving a reversed row and the fake would cheerfully let it.
+		if tx.Status == transaction.StatusReversed {
+			return transaction.ErrNotFound
+		}
+		tx.Status = status
+		tx.OccurredOn = occurredOn
+		// notes is a column of the real UPDATE. Leaving it out made the fake
+		// incapable of showing a caller that passes the wrong note.
+		tx.Notes = notes
+		tx.UpdatedAt = time.Now()
+		return nil
+	}
+	// The repository's own sentinel, not a look-alike: a different error with the
+	// same text is what makes errors.Is false everywhere.
+	return transaction.ErrNotFound
 }
 func (f *fakeTransactionRepo) Delete(id string) error {
 	for i, tx := range f.created {
@@ -168,21 +353,44 @@ func (f *fakeTransactionRepo) SumByCategories(profileID string, categoryIDs []st
 	return result, nil
 }
 
+// invoiceSigned mirrors the SQL the repository runs: an invoice total is charges
+// minus credits, so an INCOME linked to an invoice reduces it. Keeping the fakes
+// on the same rule stops a unit test from agreeing with a bug the database
+// would reject.
+func invoiceSigned(tx *transaction.Transaction) float64 {
+	if tx.Type == transaction.TypeIncome {
+		return -tx.Amount
+	}
+	return tx.Amount
+}
+
+// The repository skips CANCELLED rows; so must this, or a unit test can pass on
+// a total the database would never return.
+// Mirrors the repository: a REVERSED line is excluded as firmly as a CANCELLED one.
+// The fake dropped only CANCELLED, so a reversed charge kept counting towards the
+// bill here and did not in the database — the two disagreed about the one case the
+// SQL carries a comment about.
 func (f *fakeTransactionRepo) SumByInvoiceID(invoiceID string) (float64, error) {
 	var total float64
 	for _, tx := range f.created {
-		if tx.InvoiceID != nil && *tx.InvoiceID == invoiceID {
-			total += tx.Amount
+		if tx.InvoiceID == nil || *tx.InvoiceID != invoiceID {
+			continue
 		}
+		if tx.Status == transaction.StatusCancelled || tx.Status == transaction.StatusReversed {
+			continue
+		}
+		total += invoiceSigned(tx)
 	}
-	return total, nil
+	// The repository rounds before returning; without it the fake hides cent-level
+	// float drift in an invoice total.
+	return math.Round(total*100) / 100, nil
 }
 
 func (f *fakeTransactionRepo) SumByInvoiceIDByStatus(invoiceID string, status transaction.Status) (float64, error) {
 	var total float64
 	for _, tx := range f.created {
 		if tx.InvoiceID != nil && *tx.InvoiceID == invoiceID && tx.Status == status {
-			total += tx.Amount
+			total += invoiceSigned(tx)
 		}
 	}
 	return total, nil
@@ -217,6 +425,18 @@ func (f *fakeTransactionRepo) FindByExternalID(externalID string) (*transaction.
 
 type fakeInvoiceRepo struct {
 	invoices map[string]*invoice.Invoice
+	// findByIDErr stands in for a bill that cannot be read. It is separate from an
+	// absent one so a caller that must distinguish a failure from a normal outcome
+	// can be tested doing it.
+	findByIDErr error
+	// findByIDErrFor fails the read of ONE bill. A use case that reads several
+	// has to be testable failing on the one that matters, not on all of them.
+	findByIDErrFor map[string]error
+	// updateErr stands in for a bill that can be READ but not WRITTEN. That
+	// asymmetry is what separates "the refresh failed" from "the bill is settled":
+	// with both reads failing, the two paths look alike and a guard between them
+	// cannot be tested.
+	updateErr error
 }
 
 func (f *fakeInvoiceRepo) Create(inv *invoice.Invoice) error {
@@ -236,8 +456,20 @@ func (f *fakeInvoiceRepo) Create(inv *invoice.Invoice) error {
 }
 
 func (f *fakeInvoiceRepo) FindByID(id string) (*invoice.Invoice, error) {
+	if err, ok := f.findByIDErrFor[id]; ok {
+		return nil, err
+	}
+	if f.findByIDErr != nil {
+		return nil, f.findByIDErr
+	}
 	if inv, ok := f.invoices[id]; ok {
-		return inv, nil
+		// A COPY, like a row scanned out of Postgres. Returning the stored pointer
+		// made every mutation a use case performed on a bill "persist" with no
+		// Update call at all -- deleting the Update from restate() left the whole
+		// suite green. It is the same defect that shipped in #55 for transactions,
+		// one object over.
+		loaded := *inv
+		return &loaded, nil
 	}
 	return nil, errors.New("not found")
 }
@@ -261,21 +493,65 @@ func (f *fakeInvoiceRepo) FindOpenByBankAccountID(bankAccountID string) (*invoic
 	return nil, nil
 }
 
+// Mirrors the repository's ORDER BY closing_date DESC LIMIT 1. Iterating a map and
+// returning the first match made the pick depend on Go's map order, while production
+// is deterministic -- and overlapping legacy cycles, which is the only case where the
+// two differ, exist on this database.
 func (f *fakeInvoiceRepo) FindByBankAccountAndDate(bankAccountID string, txDate time.Time) (*invoice.Invoice, error) {
+	var best *invoice.Invoice
 	for _, inv := range f.invoices {
-		if inv.BankAccountID == bankAccountID && inv.ContainsDate(txDate) {
-			return inv, nil
+		if inv.BankAccountID != bankAccountID || !inv.ContainsDate(txDate) {
+			continue
+		}
+		if best == nil || inv.ClosingDate.After(best.ClosingDate) {
+			best = inv
 		}
 	}
-	return nil, nil
+	return best, nil
 }
 
 func (f *fakeInvoiceRepo) Update(inv *invoice.Invoice) error {
+	if f.updateErr != nil {
+		return f.updateErr
+	}
 	if f.invoices == nil {
 		return errors.New("not found")
 	}
-	f.invoices[inv.ID] = inv
+	existing, ok := f.invoices[inv.ID]
+	if !ok {
+		// The repository reports rows_affected == 0 for a bill that is not there.
+		return errors.New("invoice not found")
+	}
+	// Mirrors the repository's UPDATE column list. Storing the caller's pointer
+	// wholesale persisted fields no statement writes, and id is the key, not a value.
+	stored := *existing
+	stored.BankAccountID = inv.BankAccountID
+	stored.ReferenceDate = inv.ReferenceDate
+	stored.OpeningDate = inv.OpeningDate
+	stored.ClosingDate = inv.ClosingDate
+	stored.DueDate = inv.DueDate
+	stored.Amount = inv.Amount
+	stored.Status = inv.Status
+	stored.PaidAt = inv.PaidAt
+	stored.PaidAmount = inv.PaidAmount
+	stored.RefinancedBy = inv.RefinancedBy
+	stored.RefinancedAt = inv.RefinancedAt
+	stored.RefinancedAmount = inv.RefinancedAmount
+	stored.UpdatedAt = inv.UpdatedAt
+	f.invoices[inv.ID] = &stored
 	return nil
+}
+
+// Mirrors the repository: every bill this credit has already converted.
+func (f *fakeInvoiceRepo) FindByRefinancedBy(transactionID string) ([]*invoice.Invoice, error) {
+	var list []*invoice.Invoice
+	for _, inv := range f.invoices {
+		if inv.RefinancedBy != nil && *inv.RefinancedBy == transactionID {
+			loaded := *inv
+			list = append(list, &loaded)
+		}
+	}
+	return list, nil
 }
 
 func (f *fakeInvoiceRepo) Delete(id string) error {
@@ -345,7 +621,7 @@ func TestCreateTransactionUseCaseExpense(t *testing.T) {
 	txRepo := &fakeTransactionRepo{}
 	invoiceRepo := &fakeInvoiceRepo{}
 
-	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil)
+	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil, nil)
 	input := CreateTransactionInput{
 		ProfileID:     profileID,
 		BankAccountID: accountID,
@@ -409,10 +685,10 @@ func TestCreateTransactionUseCaseCreditLimitExceeded(t *testing.T) {
 	txRepo := &fakeTransactionRepo{}
 	invoiceRepo := &fakeInvoiceRepo{}
 
-	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil)
+	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil, nil)
 	confirmedStatus := "CONFIRMED"
 	// Use today's date so balance validation runs (historical dates skip validation)
-	today := time.Now().Format("2006-01-02")
+	today := clientDay(0)
 	input := CreateTransactionInput{
 		ProfileID:     profileID,
 		BankAccountID: accountID,
@@ -734,7 +1010,7 @@ func TestCreateTransactionUseCaseWithStatusConfirmed(t *testing.T) {
 	txRepo := &fakeTransactionRepo{}
 	invoiceRepo := &fakeInvoiceRepo{}
 
-	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil)
+	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil, nil)
 
 	confirmedStatus := "CONFIRMED"
 	input := CreateTransactionInput{
@@ -799,7 +1075,7 @@ func TestCreateTransactionUseCaseDefaultStatusPlanned(t *testing.T) {
 	txRepo := &fakeTransactionRepo{}
 	invoiceRepo := &fakeInvoiceRepo{}
 
-	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil)
+	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil, nil)
 
 	// No status provided - should default to PLANNED
 	input := CreateTransactionInput{
@@ -858,7 +1134,7 @@ func TestCreateTransactionUseCaseInvalidStatus(t *testing.T) {
 	txRepo := &fakeTransactionRepo{}
 	invoiceRepo := &fakeInvoiceRepo{}
 
-	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil)
+	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil, nil)
 
 	invalidStatus := "INVALID_STATUS"
 	input := CreateTransactionInput{
@@ -930,7 +1206,7 @@ func TestCreateTransactionPlannedSkipsBalanceValidation(t *testing.T) {
 	txRepo := &fakeTransactionRepo{}
 	invoiceRepo := &fakeInvoiceRepo{}
 
-	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil)
+	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil, nil)
 
 	// PLANNED status should skip balance validation
 	plannedStatus := "PLANNED"
@@ -997,11 +1273,11 @@ func TestCreateTransactionConfirmedValidatesBalance(t *testing.T) {
 	txRepo := &fakeTransactionRepo{}
 	invoiceRepo := &fakeInvoiceRepo{}
 
-	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil)
+	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil, nil)
 
 	// CONFIRMED status should validate balance (use today's date, historical dates skip validation)
 	confirmedStatus := "CONFIRMED"
-	today := time.Now().Format("2006-01-02")
+	today := clientDay(0)
 	input := CreateTransactionInput{
 		ProfileID:     profileID,
 		BankAccountID: accountID,
@@ -1060,7 +1336,7 @@ func TestCreateTransactionDefaultStatusSkipsBalanceValidation(t *testing.T) {
 	txRepo := &fakeTransactionRepo{}
 	invoiceRepo := &fakeInvoiceRepo{}
 
-	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil)
+	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil, nil)
 
 	// No status provided - defaults to PLANNED, should skip balance validation
 	input := CreateTransactionInput{
@@ -1119,7 +1395,7 @@ func TestCreateTransactionWithReminderOn(t *testing.T) {
 	txRepo := &fakeTransactionRepo{}
 	invoiceRepo := &fakeInvoiceRepo{}
 
-	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil)
+	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil, nil)
 
 	reminderOn := "2025-03-10" // 10 days before occurredOn
 	input := CreateTransactionInput{
@@ -1184,7 +1460,7 @@ func TestCreateTransactionWithoutReminderOn(t *testing.T) {
 	txRepo := &fakeTransactionRepo{}
 	invoiceRepo := &fakeInvoiceRepo{}
 
-	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil)
+	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil, nil)
 
 	input := CreateTransactionInput{
 		ProfileID:     profileID,
@@ -1251,10 +1527,10 @@ func TestCreateTransaction_HistoricalConfirmed_ShouldSkipBalanceValidation(t *te
 	txRepo := &fakeTransactionRepo{}
 	invoiceRepo := &fakeInvoiceRepo{}
 
-	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil)
+	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil, nil)
 
 	// Yesterday's date (historical)
-	yesterday := time.Now().AddDate(0, 0, -1).Format("2006-01-02")
+	yesterday := clientDay(-1)
 	confirmedStatus := "CONFIRMED"
 
 	input := CreateTransactionInput{
@@ -1323,10 +1599,10 @@ func TestCreateTransaction_TodayConfirmed_ShouldValidateBalance(t *testing.T) {
 	txRepo := &fakeTransactionRepo{}
 	invoiceRepo := &fakeInvoiceRepo{}
 
-	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil)
+	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil, nil)
 
 	// Today's date
-	today := time.Now().Format("2006-01-02")
+	today := clientDay(0)
 	confirmedStatus := "CONFIRMED"
 
 	input := CreateTransactionInput{
@@ -1391,10 +1667,10 @@ func TestCreateTransaction_FutureConfirmed_ShouldValidateBalance(t *testing.T) {
 	txRepo := &fakeTransactionRepo{}
 	invoiceRepo := &fakeInvoiceRepo{}
 
-	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil)
+	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil, nil)
 
 	// Tomorrow's date
-	tomorrow := time.Now().AddDate(0, 0, 1).Format("2006-01-02")
+	tomorrow := clientDay(1)
 	confirmedStatus := "CONFIRMED"
 
 	input := CreateTransactionInput{
@@ -1462,10 +1738,10 @@ func TestCreateTransaction_ConfirmedExpense_ShouldDecreaseBalance(t *testing.T) 
 	txRepo := &fakeTransactionRepo{}
 	invoiceRepo := &fakeInvoiceRepo{}
 
-	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil)
+	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil, nil)
 
 	confirmedStatus := "CONFIRMED"
-	yesterday := time.Now().AddDate(0, 0, -1).Format("2006-01-02")
+	yesterday := clientDay(-1)
 
 	input := CreateTransactionInput{
 		ProfileID:     profileID,
@@ -1536,10 +1812,10 @@ func TestCreateTransaction_ConfirmedIncome_ShouldIncreaseBalance(t *testing.T) {
 	txRepo := &fakeTransactionRepo{}
 	invoiceRepo := &fakeInvoiceRepo{}
 
-	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil)
+	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil, nil)
 
 	confirmedStatus := "CONFIRMED"
-	yesterday := time.Now().AddDate(0, 0, -1).Format("2006-01-02")
+	yesterday := clientDay(-1)
 
 	input := CreateTransactionInput{
 		ProfileID:     profileID,
@@ -1610,10 +1886,10 @@ func TestCreateTransaction_PlannedTransaction_ShouldNotUpdateBalance(t *testing.
 	txRepo := &fakeTransactionRepo{}
 	invoiceRepo := &fakeInvoiceRepo{}
 
-	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil)
+	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil, nil)
 
 	plannedStatus := "PLANNED"
-	tomorrow := time.Now().AddDate(0, 0, 1).Format("2006-01-02")
+	tomorrow := clientDay(1)
 
 	input := CreateTransactionInput{
 		ProfileID:     profileID,
@@ -1709,10 +1985,10 @@ func TestCreateTransaction_CreditCardExpense_ShouldNotUpdateBalance(t *testing.T
 	txRepo := &fakeTransactionRepo{}
 	invoiceRepo := &fakeInvoiceRepo{}
 
-	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil)
+	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil, nil)
 
 	confirmedStatus := "CONFIRMED"
-	yesterday := time.Now().AddDate(0, 0, -1).Format("2006-01-02")
+	yesterday := clientDay(-1)
 
 	input := CreateTransactionInput{
 		ProfileID:     profileID,
@@ -1790,10 +2066,10 @@ func TestCreateTransaction_CreditCardIncome_ShouldNotUpdateBalance(t *testing.T)
 	txRepo := &fakeTransactionRepo{}
 	invoiceRepo := &fakeInvoiceRepo{}
 
-	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil)
+	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil, nil)
 
 	confirmedStatus := "CONFIRMED"
-	yesterday := time.Now().AddDate(0, 0, -1).Format("2006-01-02")
+	yesterday := clientDay(-1)
 
 	input := CreateTransactionInput{
 		ProfileID:     profileID,
@@ -1861,9 +2137,9 @@ func TestDeleteTransaction_ConfirmedExpense_ShouldRestoreBalance(t *testing.T) {
 	invoiceRepo := &fakeInvoiceRepo{}
 
 	// Create a confirmed expense
-	createUC := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil)
+	createUC := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil, nil)
 	confirmedStatus := "CONFIRMED"
-	yesterday := time.Now().AddDate(0, 0, -1).Format("2006-01-02")
+	yesterday := clientDay(-1)
 
 	txn, err := createUC.Execute(CreateTransactionInput{
 		ProfileID:     profileID,
@@ -1946,9 +2222,9 @@ func TestDeleteTransaction_ConfirmedIncome_ShouldReverseBalance(t *testing.T) {
 	txRepo := &fakeTransactionRepo{}
 	invoiceRepo := &fakeInvoiceRepo{}
 
-	createUC := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil)
+	createUC := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil, nil)
 	confirmedStatus := "CONFIRMED"
-	yesterday := time.Now().AddDate(0, 0, -1).Format("2006-01-02")
+	yesterday := clientDay(-1)
 
 	txn, err := createUC.Execute(CreateTransactionInput{
 		ProfileID:     profileID,
@@ -2022,8 +2298,8 @@ func TestDeleteTransaction_PlannedTransaction_ShouldNotChangeBalance(t *testing.
 	txRepo := &fakeTransactionRepo{}
 	invoiceRepo := &fakeInvoiceRepo{}
 
-	createUC := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil)
-	yesterday := time.Now().AddDate(0, 0, -1).Format("2006-01-02")
+	createUC := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil, nil)
+	yesterday := clientDay(-1)
 
 	// PLANNED is the default status (no Status field passed)
 	txn, err := createUC.Execute(CreateTransactionInput{
@@ -2107,9 +2383,9 @@ func TestDeleteTransaction_CreditCard_ShouldNotChangeBalance(t *testing.T) {
 	txRepo := &fakeTransactionRepo{}
 	invoiceRepo := &fakeInvoiceRepo{}
 
-	createUC := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil)
+	createUC := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil, nil)
 	confirmedStatus := "CONFIRMED"
-	yesterday := time.Now().AddDate(0, 0, -1).Format("2006-01-02")
+	yesterday := clientDay(-1)
 
 	txn, err := createUC.Execute(CreateTransactionInput{
 		ProfileID:     profileID,
@@ -2213,10 +2489,10 @@ func TestCreateTransaction_ConfirmedTransfer_ShouldCreditDestination(t *testing.
 	txRepo := &fakeTransactionRepo{}
 	invoiceRepo := &fakeInvoiceRepo{}
 
-	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil)
+	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil, nil)
 
 	confirmedStatus := "CONFIRMED"
-	yesterday := time.Now().AddDate(0, 0, -1).Format("2006-01-02")
+	yesterday := clientDay(-1)
 
 	input := CreateTransactionInput{
 		ProfileID:            profileID,
@@ -2306,9 +2582,9 @@ func TestCreateTransaction_PlannedTransfer_ShouldNotUpdateAnyBalance(t *testing.
 	txRepo := &fakeTransactionRepo{}
 	invoiceRepo := &fakeInvoiceRepo{}
 
-	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil)
+	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil, nil)
 
-	yesterday := time.Now().AddDate(0, 0, -1).Format("2006-01-02")
+	yesterday := clientDay(-1)
 
 	input := CreateTransactionInput{
 		ProfileID:            profileID,
@@ -2394,9 +2670,9 @@ func TestDeleteTransaction_ConfirmedTransfer_ShouldReverseBothAccounts(t *testin
 	invoiceRepo := &fakeInvoiceRepo{}
 
 	// Create a confirmed transfer
-	createUC := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil)
+	createUC := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil, nil)
 	confirmedStatus := "CONFIRMED"
-	yesterday := time.Now().AddDate(0, 0, -1).Format("2006-01-02")
+	yesterday := clientDay(-1)
 
 	txn, err := createUC.Execute(CreateTransactionInput{
 		ProfileID:            profileID,
@@ -2499,7 +2775,7 @@ func TestUpdateTransactionStatus_TransferConfirm_ShouldCreditDestination(t *test
 
 	useCase := NewUpdateTransactionStatusUseCase(txRepo, accountRepo, nil)
 
-	yesterday := time.Now().AddDate(0, 0, -1).Format("2006-01-02")
+	yesterday := clientDay(-1)
 	_, err := useCase.Execute("tx-transfer-1", UpdateTransactionStatusInput{
 		Status:     "CONFIRMED",
 		OccurredOn: &yesterday,
@@ -2582,20 +2858,11 @@ func TestUpdateTransactionStatus_TransferCancel_ShouldReverseDestination(t *test
 	_, err := useCase.Execute("tx-transfer-2", UpdateTransactionStatusInput{
 		Status: "CANCELLED",
 	})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	// Source should be restored
-	source := accountRepo.accounts[sourceID]
-	if source.CurrentBalance != 5000 {
-		t.Fatalf("expected source balance 5000 after cancel, got %.2f", source.CurrentBalance)
-	}
-
-	// Destination should be reversed
-	dest := accountRepo.accounts[destID]
-	if dest.CurrentBalance != 1000 {
-		t.Fatalf("expected destination balance 1000 after cancel, got %.2f", dest.CurrentBalance)
+	// Cancelling a CONFIRMED movement is refused: it moved money, so it is undone by
+	// reversal, which records why and by whom. Cancelling would be a third,
+	// unaudited way out with its own semantics.
+	if err == nil {
+		t.Fatal("cancelling a confirmed transaction must be refused — use the reversal path")
 	}
 }
 
@@ -2688,10 +2955,10 @@ func TestCreateTransaction_CrossProfileTransfer_ShouldCreatePairedTransactions(t
 	txRepo := &fakeTransactionRepo{}
 	invoiceRepo := &fakeInvoiceRepo{}
 
-	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil)
+	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil, nil)
 
 	confirmedStatus := "CONFIRMED"
-	yesterday := time.Now().AddDate(0, 0, -1).Format("2006-01-02")
+	yesterday := clientDay(-1)
 
 	input := CreateTransactionInput{
 		ProfileID:             profileWB,
@@ -2799,10 +3066,10 @@ func TestCreateTransaction_CrossProfileTransfer_RequiresDestinationCategory(t *t
 	txRepo := &fakeTransactionRepo{}
 	invoiceRepo := &fakeInvoiceRepo{}
 
-	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil)
+	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil, nil)
 
 	confirmedStatus := "CONFIRMED"
-	yesterday := time.Now().AddDate(0, 0, -1).Format("2006-01-02")
+	yesterday := clientDay(-1)
 
 	input := CreateTransactionInput{
 		ProfileID:            profileWB,
@@ -2850,10 +3117,10 @@ func TestCreateTransaction_SameProfileTransfer_StillWorksAsBefore(t *testing.T) 
 	txRepo := &fakeTransactionRepo{}
 	invoiceRepo := &fakeInvoiceRepo{}
 
-	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil)
+	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil, nil)
 
 	confirmedStatus := "CONFIRMED"
-	yesterday := time.Now().AddDate(0, 0, -1).Format("2006-01-02")
+	yesterday := clientDay(-1)
 
 	input := CreateTransactionInput{
 		ProfileID:            profileID,
@@ -2945,9 +3212,14 @@ func TestDeleteTransaction_CrossProfileLinked_ShouldDeleteBoth(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	// Both transactions should be deleted
-	if len(txRepo.created) != 0 {
-		t.Fatalf("expected 0 transactions after delete, got %d", len(txRepo.created))
+	// Both rows are kept and reversed: a ledger does not delete.
+	if len(txRepo.created) != 2 {
+		t.Fatalf("expected both rows kept, got %d", len(txRepo.created))
+	}
+	for _, tx := range txRepo.created {
+		if tx.Status != transaction.StatusReversed {
+			t.Fatalf("%s status = %s, want REVERSED", tx.ID, tx.Status)
+		}
 	}
 
 	// Source balance should be restored (8500 + 1500 = 10000)
@@ -3016,7 +3288,7 @@ func TestUpdateTransactionStatus_CrossProfileConfirm_ShouldUpdateBoth(t *testing
 
 	useCase := NewUpdateTransactionStatusUseCase(txRepo, accountRepo, nil)
 
-	yesterday := time.Now().AddDate(0, 0, -1).Format("2006-01-02")
+	yesterday := clientDay(-1)
 	_, err := useCase.Execute(sourceTxID, UpdateTransactionStatusInput{
 		Status:     "CONFIRMED",
 		OccurredOn: &yesterday,
@@ -3070,13 +3342,13 @@ func TestCreateTransaction_CrossProfilePlanned_ShouldNotUpdateBalances(t *testin
 	txRepo := &fakeTransactionRepo{}
 	invRepo := &fakeInvoiceRepo{}
 
-	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, catRepo, txRepo, invRepo, nil)
+	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, catRepo, txRepo, invRepo, nil, nil)
 
 	plannedStatus := "PLANNED"
 	destAccountID := destID
 	catExpense := "cat-expense"
 	catIncome := "cat-income"
-	yesterday := time.Now().AddDate(0, 0, -1).Format("2006-01-02")
+	yesterday := clientDay(-1)
 
 	_, err := useCase.Execute(CreateTransactionInput{
 		ProfileID:             profileWB,
@@ -3176,30 +3448,11 @@ func TestUpdateTransactionStatus_CrossProfileCancel_ShouldReverseBoth(t *testing
 		Status: "CANCELLED",
 		Reason: strPtr("Cancelado"),
 	})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	// Source balance should be restored (8500 + 50 = 8550) — EXPENSE reversal
-	source := accountRepo.accounts[sourceID]
-	if source.CurrentBalance != 8550 {
-		t.Fatalf("expected source balance 8550, got %.2f", source.CurrentBalance)
-	}
-
-	// Dest balance should be reversed (550 - 50 = 500) — INCOME reversal
-	dest := accountRepo.accounts[destID]
-	if dest.CurrentBalance != 500 {
-		t.Fatalf("expected dest balance 500, got %.2f", dest.CurrentBalance)
-	}
-
-	// Both should be cancelled
-	sourceTx, _ := txRepo.GetByID(sourceTxID)
-	if sourceTx.Status != transaction.StatusCancelled {
-		t.Fatalf("expected source CANCELLED, got %s", sourceTx.Status)
-	}
-	linkedTx, _ := txRepo.GetByID(destTxID)
-	if linkedTx.Status != transaction.StatusCancelled {
-		t.Fatalf("expected linked CANCELLED, got %s", linkedTx.Status)
+	// Cancelling a CONFIRMED movement is refused: it moved money, so it is undone by
+	// reversal, which records why and by whom. Cancelling would be a third,
+	// unaudited way out with its own semantics.
+	if err == nil {
+		t.Fatal("cancelling a confirmed transaction must be refused — use the reversal path")
 	}
 }
 
@@ -3634,14 +3887,12 @@ func TestUpdateTransaction_ConfirmedToPlanned_ReversesBalance(t *testing.T) {
 		OccurredOn:    now.Format("2006-01-02"),
 	})
 
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	// Balance: 800 + 200 (reverse confirmed expense) = 1000
-	acc := accountRepo.accounts[accountID]
-	if acc.CurrentBalance != 1000 {
-		t.Fatalf("expected balance 1000, got %.2f", acc.CurrentBalance)
+	// Moving a confirmed row back to planned undoes the money with no motive, no
+	// actor and no reversed_at, and the database CHECK demanding an audit trail
+	// never sees it. It is the same unaudited exit as cancelling a confirmed row,
+	// through a different door.
+	if err == nil {
+		t.Fatal("confirmed -> planned must be refused: undo a confirmed movement by reversing it")
 	}
 }
 
@@ -3703,7 +3954,7 @@ func TestUpdateTransaction_TransferDestinationChange_AdjustsBothDests(t *testing
 		Type:                 transaction.TypeTransfer,
 		Status:               transaction.StatusConfirmed,
 		Amount:               200,
-		Currency:              "BRL",
+		Currency:             "BRL",
 		Description:          "Transferencia",
 		OccurredOn:           now,
 		CreatedAt:            now,
@@ -3765,24 +4016,24 @@ func TestUpdateTransaction_CreditCardAccountChange_ReassignsInvoice(t *testing.T
 
 	accountRepo := &fakeAccountRepo{accounts: map[string]*bankaccount.BankAccount{
 		ccAccountA: {
-			ID:          ccAccountA,
-			ProfileID:   profileID,
-			Name:        "Cartão Nubank",
-			Type:        bankaccount.AccountTypeCreditCard,
-			Currency:    "BRL",
-			IsActive:    true,
-			ClosingDay:  &closingDay,
-			DueDay:      &dueDay,
+			ID:         ccAccountA,
+			ProfileID:  profileID,
+			Name:       "Cartão Nubank",
+			Type:       bankaccount.AccountTypeCreditCard,
+			Currency:   "BRL",
+			IsActive:   true,
+			ClosingDay: &closingDay,
+			DueDay:     &dueDay,
 		},
 		ccAccountB: {
-			ID:          ccAccountB,
-			ProfileID:   profileID,
-			Name:        "Cartão Mercado Pago",
-			Type:        bankaccount.AccountTypeCreditCard,
-			Currency:    "BRL",
-			IsActive:    true,
-			ClosingDay:  &closingDay,
-			DueDay:      &dueDay,
+			ID:         ccAccountB,
+			ProfileID:  profileID,
+			Name:       "Cartão Mercado Pago",
+			Type:       bankaccount.AccountTypeCreditCard,
+			Currency:   "BRL",
+			IsActive:   true,
+			ClosingDay: &closingDay,
+			DueDay:     &dueDay,
 		},
 	}}
 
@@ -4135,10 +4386,19 @@ func TestRecalculateBalance_SumsConfirmedTransactions(t *testing.T) {
 		t.Fatalf("expected old balance 999, got %.2f", result.OldBalance)
 	}
 
-	// Account should be updated
+	// Execute REPORTS; it does not write. Correcting silently is what let a drift be
+	// erased along with the evidence of the bug behind it.
 	acc := accountRepo.accounts[accountID]
-	if acc.CurrentBalance != 900 {
-		t.Fatalf("expected account balance 900, got %.2f", acc.CurrentBalance)
+	if acc.CurrentBalance != 999 {
+		t.Fatalf("Execute wrote the balance (%.2f): reporting must not correct", acc.CurrentBalance)
+	}
+
+	// Refresh is the maintenance path and does write.
+	if _, err := useCase.Refresh(accountID); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if acc = accountRepo.accounts[accountID]; acc.CurrentBalance != 900 {
+		t.Fatalf("expected account balance 900 after Refresh, got %.2f", acc.CurrentBalance)
 	}
 }
 
@@ -4234,20 +4494,20 @@ func TestCreateTransaction_Installments_ShouldCreateMultipleTransactions(t *test
 	txRepo := &fakeTransactionRepo{}
 	invoiceRepo := &fakeInvoiceRepo{}
 
-	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil)
+	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil, nil)
 
 	confirmedStatus := "CONFIRMED"
 	installmentTotal := 2
 
 	input := CreateTransactionInput{
-		ProfileID:      profileID,
-		BankAccountID:  creditCardID,
-		Type:           "EXPENSE",
-		Status:         &confirmedStatus,
-		Amount:         31.46,
-		Currency:       "BRL",
-		Description:    "Kvn Imersao 2026 Dolar",
-		OccurredOn:     "2026-02-28",
+		ProfileID:        profileID,
+		BankAccountID:    creditCardID,
+		Type:             "EXPENSE",
+		Status:           &confirmedStatus,
+		Amount:           31.46,
+		Currency:         "BRL",
+		Description:      "Kvn Imersao 2026 Dolar",
+		OccurredOn:       "2026-02-28",
 		InstallmentTotal: &installmentTotal,
 	}
 
@@ -4351,7 +4611,7 @@ func TestCreateTransaction_Installments_RegularAccount_ShouldCreateMultiple(t *t
 	txRepo := &fakeTransactionRepo{}
 	invoiceRepo := &fakeInvoiceRepo{}
 
-	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil)
+	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil, nil)
 
 	plannedStatus := "PLANNED"
 	installmentTotal := 3
@@ -4439,7 +4699,7 @@ func TestCreateTransaction_SingleInstallment_ShouldCreateNormally(t *testing.T) 
 	txRepo := &fakeTransactionRepo{}
 	invoiceRepo := &fakeInvoiceRepo{}
 
-	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil)
+	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil, nil)
 
 	plannedStatus := "PLANNED"
 	installmentTotal := 1
@@ -4500,7 +4760,7 @@ func TestCreateTransaction_ManualInstallment_ShouldNotAutoCreate(t *testing.T) {
 	txRepo := &fakeTransactionRepo{}
 	invoiceRepo := &fakeInvoiceRepo{}
 
-	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil)
+	useCase := NewCreateTransactionUseCase(profileRepo, accountRepo, categoryRepo, txRepo, invoiceRepo, nil, nil)
 
 	plannedStatus := "PLANNED"
 	installmentNumber := 2
@@ -4546,4 +4806,99 @@ func TestCreateTransaction_ManualInstallment_ShouldNotAutoCreate(t *testing.T) {
 	if txn.InvoiceID == nil {
 		t.Fatalf("expected invoiceID to be set for credit card transaction")
 	}
+}
+
+func (f *fakeTransactionRepo) DeleteMany(ids []string) error {
+	for _, id := range ids {
+		if err := f.Delete(id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Mirrors ReverseMany, which has its OWN update statement: status and the four
+// reversal columns, guarded by status <> 'REVERSED'. Routing the fake through
+// Update() conflated the two statements -- Update writes neither reversed_at nor the
+// motive, so the reversal record reached the fake only because GetByID used to hand
+// back the stored pointer.
+func (f *fakeTransactionRepo) ReverseMany(txns []*transaction.Transaction) error {
+	for _, t := range txns {
+		found := false
+		for i, existing := range f.created {
+			if existing.ID != t.ID {
+				continue
+			}
+			found = true
+			// Terminal in the database too: two concurrent reversals both read
+			// CONFIRMED and both pass the domain check.
+			if existing.Status == transaction.StatusReversed {
+				return transaction.ErrAlreadyReversed
+			}
+			stored := *existing
+			stored.Status = t.Status
+			stored.ReversedAt = t.ReversedAt
+			stored.ReversalReason = t.ReversalReason
+			stored.ReversalNote = t.ReversalNote
+			stored.ReversedBy = t.ReversedBy
+			f.created[i] = &stored
+			break
+		}
+		if !found {
+			return transaction.ErrNotFound
+		}
+	}
+	return nil
+}
+
+// CancelStatus mirrors the real repository: it PERSISTS status, date, notes and the four reversal
+// columns, and refuses a row that is already REVERSED (terminal in the database too).
+// The fake wrote one field on the caller's own pointer and stored nothing, so the
+// reversal record existed only for as long as that pointer did.
+func (f *fakeTransactionRepo) CancelStatus(txn *transaction.Transaction, occurredOn time.Time) error {
+	if err, ok := f.updateErrFor[txn.ID]; ok {
+		return err
+	}
+	for i, existing := range f.created {
+		if existing.ID != txn.ID {
+			continue
+		}
+		if existing.Status == transaction.StatusReversed {
+			return transaction.ErrNotFound
+		}
+		stored := *existing
+		stored.Status = txn.Status
+		stored.OccurredOn = occurredOn
+		stored.Notes = txn.Notes
+		stored.ReversedAt = txn.ReversedAt
+		stored.ReversalReason = txn.ReversalReason
+		stored.ReversalNote = txn.ReversalNote
+		stored.ReversedBy = txn.ReversedBy
+		stored.UpdatedAt = time.Now()
+		f.created[i] = &stored
+		return nil
+	}
+	return transaction.ErrNotFound
+}
+
+// Faithful to the real one: only live payment legs count. A fake that ignored the
+// status would let a reversed payment keep a bill looking settled — the defect this
+// method exists to close.
+func (f *fakeTransactionRepo) SumLivePaymentsByInvoiceID(invoiceID string) (float64, error) {
+	var total float64
+	for _, tx := range f.created {
+		if tx.PaidInvoiceID == nil || *tx.PaidInvoiceID != invoiceID {
+			continue
+		}
+		if tx.Status != transaction.StatusConfirmed {
+			continue
+		}
+		total += tx.Amount
+	}
+	return total, nil
+}
+
+// No mapping means nothing, never a guess — the same answer the real repository gives.
+func (f *fakeAccountRepo) FindByProviderAccountID(string) (*bankaccount.BankAccount, error) {
+	return nil, nil
 }
