@@ -3,13 +3,16 @@
  * Displays the time labels column for TimeSlotView
  */
 
+import { AllDayRow } from './AllDayRow';
+
 interface TimeColumnProps {
   hours: number[];
   days: Date[];
   daysOfWeek?: string[];
+  allDayRows: number;
 }
 
-export default function TimeColumn({ hours, days, daysOfWeek }: TimeColumnProps) {
+export default function TimeColumn({ hours, days, daysOfWeek, allDayRows }: TimeColumnProps) {
   const isSingleDay = days.length === 1;
 
   return (
@@ -32,6 +35,10 @@ export default function TimeColumn({ hours, days, daysOfWeek }: TimeColumnProps)
         {/* Month and year */}
         {days.length <= 3 && <div className={`${isSingleDay ? 'text-base' : 'text-xs'}`}>XXXXXXXXX</div>}
       </div>
+
+      <AllDayRow rows={allDayRows}>
+        <div className="pr-3 pt-1 text-right text-xs text-white/70">dia todo</div>
+      </AllDayRow>
 
       {/* Hour labels - positioned to align with grid lines */}
       {hours.map((hour) => (

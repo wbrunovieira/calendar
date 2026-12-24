@@ -94,3 +94,19 @@ describe('TimeSlotEventCard title overflow', () => {
     expect(classes).not.toContain('line-clamp-2');
   });
 });
+
+describe('TimeSlotEventCard vertical overflow in the week view', () => {
+  const clampOf = () => Number(screen.getByText(LONG_TITLE).style.webkitLineClamp);
+
+  it('limits a one-hour title to the lines that fit and gives it the icon space', () => {
+    renderCard(7, '09:00', '10:00', 1);
+    expect(clampOf()).toBe(2);
+    expect(screen.queryByText('📅')).toBeNull();
+  });
+
+  it('shows more lines, and the icon, as the event gets longer', () => {
+    renderCard(7, '09:00', '12:00', 1);
+    expect(clampOf()).toBeGreaterThan(5);
+    expect(screen.getByText('📅')).toBeInTheDocument();
+  });
+});

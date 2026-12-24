@@ -142,6 +142,11 @@ export default function TimeSlotEventCard({
   const VERY_SHORT_EVENT_THRESHOLD = PIXELS_PER_HOUR / 2; // 48px = 30 minutes
   const FIFTEEN_MINUTE_THRESHOLD = PIXELS_PER_HOUR / 4; // 24px = 15 minutes
 
+  // Week view, events of 1 hour or more: the title gets whole lines of the space left under the
+  // icon (36px), the time and divider (29px) and the vertical padding (16px).
+  const weekShowsIcon = eventHeight >= PIXELS_PER_HOUR * 1.5;
+  const weekTitleLines = Math.max(1, Math.floor((eventHeight - 16 - 29 - (weekShowsIcon ? 36 : 0)) / 20));
+
   // Calculate minimum height based on actual event duration
   const getMinHeight = () => {
     // No minHeight for any event to prevent visual overlap
@@ -568,74 +573,6 @@ export default function TimeSlotEventCard({
               </div>
             )}
           </div>
-        ) : daysCount === 3 ? (
-          /* Layout para visualização de 3 dias - Híbrido com hierarquia visual */
-          <>
-            <div className={`flex-1 min-w-0 ${padding} flex flex-col justify-center ${isCompleted ? 'relative' : ''}`}>
-              {/* Icon e Title lado a lado */}
-              <div className="flex items-center gap-2 pb-2">
-                <span className="text-3xl flex-shrink-0">
-                  {category?.icon || '📅'}
-                </span>
-                <div className="flex-1 min-w-0">
-                  <div className={`font-bold text-sm leading-tight truncate ${isCompleted ? 'line-through opacity-70' : ''}`}>
-                    {event.title}
-                  </div>
-                  <div className={`text-xs mt-0.5 opacity-90 ${isCompleted ? 'line-through opacity-60' : ''}`}>
-                    ⏰ {event.startTime}{event.endTime && `-${event.endTime}`}
-                  </div>
-                </div>
-              </div>
-
-              {isCompleted && (
-                <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-                  <div className="bg-green-500 rounded-full p-2.5 shadow-lg animate-pulse">
-                    <svg className="w-8 h-8" fill="white" viewBox="0 0 24 24">
-                      <path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z" />
-                    </svg>
-                  </div>
-                </div>
-              )}
-            </div>
-
-            {/* Coluna direita compacta - Hierarquia visual */}
-            <div className="flex flex-col gap-1.5 px-2 py-3 justify-center border-l border-white/20 min-w-[140px]">
-              {/* Category */}
-              {category?.name && (
-                <div className="flex items-center gap-1.5">
-                  <div
-                    className="w-3.5 h-3.5 rounded-md flex-shrink-0 shadow-sm border border-white/30"
-                    style={{ backgroundColor: category.color }}
-                  />
-                  <div className={`text-xs font-bold leading-tight truncate ${isCompleted ? 'line-through opacity-70' : ''}`}>
-                    {category.name}
-                  </div>
-                </div>
-              )}
-
-              {/* Type com conector */}
-              {(category?.type || categoryType) && (
-                <div className="flex items-start gap-1 ml-0.5">
-                  <div className="flex flex-col items-center pt-0.5">
-                    <div className="w-0.5 h-1.5 bg-white/20" />
-                    <div className="w-2 h-0.5 bg-white/20" />
-                  </div>
-                  {/* Ícone do CategoryType se disponível, senão badge colorido */}
-                  {categoryType?.icon ? (
-                    <span className="text-sm leading-none pt-0.5">{categoryType.icon.trim()}</span>
-                  ) : (
-                    <div
-                      className="w-2 h-2 rounded-sm flex-shrink-0 mt-0.5 shadow-sm border border-white/15"
-                      style={{ backgroundColor: categoryType?.color || category?.color, opacity: 0.75 }}
-                    />
-                  )}
-                  <div className={`text-xs capitalize opacity-75 leading-tight pt-0.5 truncate ${isCompleted ? 'line-through opacity-50' : ''}`}>
-                    {categoryType?.name || category?.type}
-                  </div>
-                </div>
-              )}
-            </div>
-          </>
         ) : eventHeight <= FIFTEEN_MINUTE_THRESHOLD && positionInfo.totalColumns >= 2 && daysCount === 7 ? (
           /* Layout ultra-compacto para eventos de 15 minutos SOBREPOSTOS na visualização de 7 dias - Apenas horário */
           <div className="flex-1 min-w-0 px-0 flex items-center justify-center">
@@ -704,11 +641,13 @@ export default function TimeSlotEventCard({
           /* Layout para eventos de 1 hora+ na visualização de 7 dias */
           <div className={`flex-1 min-w-0 ${padding} flex flex-col ${isCompleted ? 'relative' : ''}`}>
             {/* Category Icon - centered, prominent */}
-            <div className="text-center pb-1">
-              <span className="text-2xl">
-                {category?.icon || '📅'}
-              </span>
-            </div>
+            {weekShowsIcon && (
+              <div className="text-center pb-1">
+                <span className="text-2xl">
+                  {category?.icon || '📅'}
+                </span>
+              </div>
+            )}
 
             {/* Time - single line, bold */}
             <div className={`font-bold text-xs text-center leading-none whitespace-nowrap pb-2 ${isCompleted ? 'line-through opacity-70' : ''}`}>
@@ -719,7 +658,10 @@ export default function TimeSlotEventCard({
             <div className="w-full h-px bg-white/20 mb-2"></div>
 
             {/* Event Title - more space */}
-            <div className={`text-sm leading-relaxed break-words ${isCompleted ? 'line-through opacity-70' : ''}`}>
+            <div
+              className={`text-sm leading-5 break-words overflow-hidden ${isCompleted ? 'line-through opacity-70' : ''}`}
+              style={{ display: '-webkit-box', WebkitBoxOrient: 'vertical', WebkitLineClamp: weekTitleLines }}
+            >
               {event.title}
             </div>
 
