@@ -127,6 +127,37 @@ describe('proxyToBackend', () => {
   });
 });
 
+describe('proxyToBackend Google OAuth redirect', () => {
+  const connectPath = ['google-calendar', 'auth', 'connect'];
+  const get = (path: string[]) =>
+    proxyToBackend(new Request(`https://x/api/backend/${path.join('/')}`), path, config);
+  const redirectTo = (location: string) =>
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 302, headers: { location } }));
+
+  it('hands the consent page redirect to the browser', async () => {
+    const consent = 'https://accounts.google.com/o/oauth2/v2/auth?state=s';
+    redirectTo(consent);
+    const res = await get(connectPath);
+    expect(res.status).toBe(302);
+    expect(res.headers.get('location')).toBe(consent);
+  });
+
+  it.each([
+    'https://evil.com/',
+    'https://accounts.google.com.evil.com/',
+    'http://accounts.google.com/',
+    '/relative',
+  ])('drops any other destination (%s)', async (location) => {
+    redirectTo(location);
+    expect((await get(connectPath)).headers.has('location')).toBe(false);
+  });
+
+  it('drops redirects from every other route', async () => {
+    redirectTo('https://accounts.google.com/');
+    expect((await get(['events'])).headers.has('location')).toBe(false);
+  });
+});
+
 describe('proxyToBackend write protection (CSRF)', () => {
   const json = (headers: Record<string, string>, method = 'POST') =>
     new Request('https://calendar.example.com/api/backend/events', {
