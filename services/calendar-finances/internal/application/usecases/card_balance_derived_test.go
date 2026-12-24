@@ -203,9 +203,12 @@ func TestCommittedStillCountsTheWholeInstalmentPlan(t *testing.T) {
 }
 
 func TestTheBalanceReportedIsWhatIsOwedNow(t *testing.T) {
-	repo, invoices, txs, _ := cardWithAnInstalmentPlan()
+	repo, invoices, txs, hoje := cardWithAnInstalmentPlan()
 
-	account, err := NewGetBankAccountUseCase(repo, NewCardOutstanding(invoices, txs)).Execute("card")
+	// Pinned to the fixture's day: with the wall clock, this went red on 24/12/2026
+	// once the December bill fell due, and took every PR's CI with it.
+	outstanding := NewCardOutstanding(invoices, txs).WithClock(func() time.Time { return hoje })
+	account, err := NewGetBankAccountUseCase(repo, outstanding).Execute("card")
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
 	}
