@@ -9,6 +9,7 @@ import {
   Redirect,
   HttpCode,
   HttpStatus,
+  Logger,
 } from '@nestjs/common';
 import { Public } from '../../../../common/auth/public.decorator';
 import { createOAuthState, verifyOAuthState } from '../services/oauth-state';
@@ -19,6 +20,8 @@ import { PullGoogleChangesUseCase } from '../../application/use-cases/pull-googl
 
 @Controller('google-calendar')
 export class GoogleCalendarController {
+  private readonly logger = new Logger(GoogleCalendarController.name);
+
   constructor(
     private readonly googleOAuthService: GoogleOAuthService,
     private readonly connectGoogleCalendar: ConnectGoogleCalendarUseCase,
@@ -50,7 +53,14 @@ export class GoogleCalendarController {
     // Google omits the code when the user declines consent.
     if (!code) return { url: `${frontendUrl}?connected=false` };
 
-    await this.connectGoogleCalendar.execute(code, calendarId);
+    try {
+      await this.connectGoogleCalendar.execute(code, calendarId);
+    } catch (error) {
+      // The browser is on the API's domain here, so an exception would leave the user on raw JSON.
+      // Message only: a Google client error object carries the request, code included.
+      this.logger.error(`Google connection failed: ${error instanceof Error ? error.message : 'unknown error'}`);
+      return { url: `${frontendUrl}?connected=error` };
+    }
     return { url: `${frontendUrl}?connected=true` };
   }
 

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { BadRequestException } from '@nestjs/common';
+import { BadRequestException, Logger } from '@nestjs/common';
 import { GoogleCalendarController } from './google-calendar.controller';
 import { IS_PUBLIC_KEY } from '../../../../common/auth/public.decorator';
 import { createOAuthState, verifyOAuthState } from '../services/oauth-state';
@@ -47,9 +47,19 @@ describe('GoogleCalendarController OAuth flow', () => {
     expect(result).toEqual({ url: `${FRONTEND}?connected=false` });
   });
 
+  it('returns to the app when Google rejects the code, without logging it', async () => {
+    const logged = vi.spyOn(Logger.prototype, 'error').mockImplementation(() => {});
+    connect.execute.mockRejectedValueOnce(new Error('invalid_grant'));
+    const result = await controller.callback('code-1', createOAuthState('cal-1', SECRET));
+    expect(result).toEqual({ url: `${FRONTEND}?connected=error` });
+    expect(logged).toHaveBeenCalledWith(expect.stringContaining('invalid_grant'));
+    expect(JSON.stringify(logged.mock.calls)).not.toContain('code-1');
+  });
+
   it('opens only the callback to requests without an API token', () => {
     const proto = GoogleCalendarController.prototype;
     expect(Reflect.getMetadata(IS_PUBLIC_KEY, proto.callback)).toBe(true);
+    expect(Reflect.getMetadata(IS_PUBLIC_KEY, GoogleCalendarController)).toBeUndefined();
     for (const handler of [proto.connect, proto.disconnect, proto.pullSync]) {
       expect(Reflect.getMetadata(IS_PUBLIC_KEY, handler)).toBeUndefined();
     }

@@ -23,6 +23,8 @@ function ConnectedToast({
       onRefresh();
     } else if (searchParams.get('connected') === 'false') {
       onToast('Conexão com o Google Calendar cancelada.');
+    } else if (searchParams.get('connected') === 'error') {
+      onToast('Não foi possível conectar o Google Calendar. Tente novamente.');
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
