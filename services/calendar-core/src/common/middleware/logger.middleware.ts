@@ -4,22 +4,21 @@ import { Request, Response, NextFunction } from 'express';
 @Injectable()
 export class LoggerMiddleware implements NestMiddleware {
   use(req: Request, res: Response, next: NextFunction) {
-    const { method, originalUrl, ip } = req;
+    const { method, ip } = req;
+    // Headers carry the API token and bodies carry personal data, so neither is logged. The query
+    // string is dropped too: the OAuth callback receives its authorization code there.
+    const path = req.originalUrl.split('?')[0];
     const startTime = Date.now();
 
     console.log(
-      `[${new Date().toISOString()}] ${method} ${originalUrl} - IP: ${ip}`,
+      `[${new Date().toISOString()}] ${method} ${path} - IP: ${ip}`,
     );
-    console.log('Headers:', JSON.stringify(req.headers, null, 2));
-    if (req.body && Object.keys(req.body).length > 0) {
-      console.log('Body:', JSON.stringify(req.body, null, 2));
-    }
 
     res.on('finish', () => {
       const { statusCode } = res;
       const duration = Date.now() - startTime;
       console.log(
-        `[${new Date().toISOString()}] ${method} ${originalUrl} ${statusCode} - ${duration}ms`,
+        `[${new Date().toISOString()}] ${method} ${path} ${statusCode} - ${duration}ms`,
       );
     });
 
