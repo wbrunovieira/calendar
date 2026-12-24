@@ -23,10 +23,26 @@ import (
 type CardOutstanding struct {
 	invoiceRepo invoice.Repository
 	txRepo      transaction.Repository
+	// now is the clock Apply asks "owed as of when?". A field and not a bare
+	// time.Now() because a fixture built around a fixed day only stays true until
+	// the calendar walks past its due dates: TestTheBalanceReportedIsWhatIsOwedNow
+	// started failing on 24/12/2026 with no code change.
+	now func() time.Time
 }
 
 func NewCardOutstanding(invoiceRepo invoice.Repository, txRepo transaction.Repository) *CardOutstanding {
-	return &CardOutstanding{invoiceRepo: invoiceRepo, txRepo: txRepo}
+	return &CardOutstanding{invoiceRepo: invoiceRepo, txRepo: txRepo, now: time.Now}
+}
+
+// WithClock returns a copy that reads the given clock. For tests that pin
+// "today". A copy, so a caller cannot change the clock of an instance someone else
+// holds; nil keeps the wall clock instead of panicking inside Apply.
+func (c *CardOutstanding) WithClock(now func() time.Time) *CardOutstanding {
+	pinned := *c
+	if now != nil {
+		pinned.now = now
+	}
+	return &pinned
 }
 
 // Apply rewrites the balance of every credit card in the slice with the derived
@@ -37,7 +53,7 @@ func (c *CardOutstanding) Apply(accounts []*bankaccount.BankAccount) error {
 		if account == nil || !account.IsCreditCard() {
 			continue
 		}
-		owed, err := c.OwedNow(account, time.Now())
+		owed, err := c.OwedNow(account, c.now())
 		if err != nil {
 			return err
 		}
