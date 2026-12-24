@@ -834,3 +834,15 @@ func TestMarkPayment_UnknownBillIsNotFoundNotAFailure(t *testing.T) {
 		t.Fatalf("got %v, want it to be the domain's invoice.ErrNotFound", err)
 	}
 }
+
+// A typo that is not even valid UUID syntax never reaches "no rows": Postgres refuses
+// to parse it, and that came back as a 500 that n8n and the agents retry forever.
+func TestMarkPayment_UnparseableBillIdIsNotFound(t *testing.T) {
+	uc, _, invRepo := paymentFixture(t)
+	invRepo.findByIDErrFor = map[string]error{
+		"4057aa4c-x986": errors.New(`pq: invalid input syntax for type uuid: "4057aa4c-x986"`),
+	}
+	if err := uc.Execute("pagamento", "4057aa4c-x986"); !errors.Is(err, ErrInvoiceNotFound) {
+		t.Fatalf("got %v, want ErrInvoiceNotFound", err)
+	}
+}
