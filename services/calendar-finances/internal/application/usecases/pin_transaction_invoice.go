@@ -51,7 +51,7 @@ func (uc *PinTransactionInvoiceUseCase) Execute(transactionID, invoiceID string)
 		return fmt.Errorf("reading the bill: %w", err)
 	}
 	if inv == nil {
-		return errors.New("invoice not found")
+		return ErrInvoiceNotFound
 	}
 	if inv.BankAccountID != account.ID {
 		// Filing a charge onto another card's bill is not a choice worth honouring.

@@ -2,7 +2,6 @@ package persistence
 
 import (
 	"database/sql"
-	"errors"
 	"time"
 
 	"github.com/brunovieira/calendar-finances/internal/domain/invoice"
@@ -44,7 +43,7 @@ func (r *InvoiceRepository) FindByID(id string) (*invoice.Invoice, error) {
 		&inv.Amount, &inv.Status, &inv.PaidAt, &inv.PaidAmount, &inv.RefinancedBy, &inv.RefinancedAt, &inv.RefinancedAmount, &inv.CreatedAt, &inv.UpdatedAt,
 	)
 	if err == sql.ErrNoRows {
-		return nil, errors.New("invoice not found")
+		return nil, invoice.ErrNotFound
 	}
 	if err != nil {
 		return nil, err
@@ -163,7 +162,7 @@ func (r *InvoiceRepository) Update(inv *invoice.Invoice) error {
 		return err
 	}
 	if rowsAffected == 0 {
-		return errors.New("invoice not found")
+		return invoice.ErrNotFound
 	}
 
 	return nil
@@ -211,7 +210,7 @@ func (r *InvoiceRepository) Delete(id string) error {
 		return err
 	}
 	if rowsAffected == 0 {
-		return errors.New("invoice not found")
+		return invoice.ErrNotFound
 	}
 
 	return nil

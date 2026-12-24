@@ -3,6 +3,7 @@ package handlers
 import (
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -487,7 +488,10 @@ func mapMarkInvoicePaymentError(err error) (int, string) {
 		return http.StatusBadRequest, err.Error()
 	default:
 		// Deliberately not err.Error(): a wrapped driver error says more about the
-		// database than the caller should see.
+		// database than the caller should see. But it has to land somewhere: this
+		// branch used to drop it, and #3314 -- a mistyped bill id -- took a session to
+		// diagnose because the only trace was the neutral message below.
+		log.Printf("mark invoice payment: %v", err)
 		return http.StatusInternalServerError, "could not record the invoice payment"
 	}
 }

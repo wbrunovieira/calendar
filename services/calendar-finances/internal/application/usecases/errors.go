@@ -4,6 +4,7 @@ import (
 	"errors"
 
 	"github.com/brunovieira/calendar-finances/internal/domain/bankaccount"
+	"github.com/brunovieira/calendar-finances/internal/domain/invoice"
 )
 
 var (
@@ -23,8 +24,9 @@ var (
 	// The domain's value, not a copy of its text: the repository returns this one, so
 	// a handler comparing against it now recognises a missing account instead of
 	// reporting the service broken.
-	ErrBankAccountNotFound         = bankaccount.ErrNotFound
-	ErrInvoiceNotFound             = errors.New("invoice not found")
+	ErrBankAccountNotFound = bankaccount.ErrNotFound
+	// Same reasoning, for bills (#3314).
+	ErrInvoiceNotFound             = invoice.ErrNotFound
 	ErrInvoiceNotOpen              = errors.New("invoice is not open")
 	ErrInvoiceAlreadyPaid          = errors.New("invoice is already paid")
 	ErrNotCreditCard               = errors.New("bank account is not a credit card")
