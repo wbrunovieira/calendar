@@ -85,6 +85,7 @@ AUTH_REQUIRED_ROUTES=(
     "Finances UI|https://finances.wbdigitalsolutions.com/"
     "Health UI|https://health.wbdigitalsolutions.com/activities"
     "Health proxy|https://health.wbdigitalsolutions.com/api/health-backend/profiles"
+    "Langfuse|https://calendar-langfuse.wbdigitalsolutions.com/"
 )
 
 # SSL domains to check
@@ -241,6 +242,9 @@ check_auth_required() {
             401|403|302|307) closed=$((closed + 1)) ;;
             000|"")
                 unverified=$((unverified + 1))
+                # The endpoint check probes these services on the loopback, so this is the only
+                # place that notices their public address is unreachable.
+                add_alert "${label}: endereco publico sem resposta"
                 skipped="${skipped}
   - ${label}: sem resposta" ;;
             *)
@@ -263,7 +267,7 @@ check_ssl() {
 
     for domain in "${SSL_DOMAINS[@]}"; do
         EXPIRY=$(echo | openssl s_client -servername "$domain" -connect "$domain":443 2>/dev/null \
-            | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2)
+            | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2 || true)
 
         if [[ -n "$EXPIRY" ]]; then
             EXPIRY_EPOCH=$(date -d "$EXPIRY" +%s 2>/dev/null || echo "0")
