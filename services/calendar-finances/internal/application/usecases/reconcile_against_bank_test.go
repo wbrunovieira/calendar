@@ -559,7 +559,7 @@ func TestBankReconciliationNamesABankAccountNoActiveAccountClaims(t *testing.T) 
 		owed:  map[string]float64{"prov-conta": 718.36, "prov-cartao": 4237.87},
 		kinds: map[string]string{"prov-conta": "BANK", "prov-cartao": "CREDIT"},
 		extra: map[string]bankaccount.ProviderFigure{
-			"prov-nubank": {Amount: 0.51, HasAmount: true, Kind: "BANK", Name: "41722077-9", Institution: "Nubank"},
+			"prov-nubank": {Amount: 0.51, HasAmount: true, Kind: "BANK", Name: "12345678-9", Institution: "Nubank"},
 		},
 	}
 	uc, repo := reconciliationFixture(bank)
@@ -581,7 +581,7 @@ func TestBankReconciliationNamesABankAccountNoActiveAccountClaims(t *testing.T) 
 	if len(report.UnmappedAtBank) != 2 {
 		t.Fatalf("unmappedAtBank = %v, want both unclaimed bank accounts", report.UnmappedAtBank)
 	}
-	for _, want := range []string{"Clear / CCTVM 102 (BANK)", "Nubank / 41722077-9 (BANK)"} {
+	for _, want := range []string{"Clear / CCTVM 102 (BANK)", "Nubank / 12345678-9 (BANK)"} {
 		found := false
 		for _, got := range report.UnmappedAtBank {
 			if got == want {

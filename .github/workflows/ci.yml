@@ -15,6 +15,18 @@ env:
   NODE_VERSION: "20"
 
 jobs:
+  # ── Public repository: no real account numbers, CPF or CNPJ in tracked files. ──
+  bank-identifiers:
+    name: no bank identifiers
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Self-test
+        working-directory: scripts
+        run: python3 -m unittest test_check_bank_identifiers
+      - name: Scan tracked files
+        run: python3 scripts/check_bank_identifiers.py
+
   # ── calendar-core: build (typecheck) + unit (Vitest, sem DB). ──
   # Lint fica de fora por ora: 600+ erros pré-existentes de ESLint.
   core:
