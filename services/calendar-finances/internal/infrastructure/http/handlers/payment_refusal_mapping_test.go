@@ -8,6 +8,7 @@ import (
 
 	"github.com/brunovieira/calendar-finances/internal/application/usecases"
 	"github.com/brunovieira/calendar-finances/internal/domain/bankaccount"
+	"github.com/brunovieira/calendar-finances/internal/domain/invoice"
 	transactionPkg "github.com/brunovieira/calendar-finances/internal/domain/transaction"
 )
 
@@ -52,6 +53,11 @@ func TestNotFoundAndFailuresStayDistinct(t *testing.T) {
 		if status, _ := mapMarkInvoicePaymentError(e); status != http.StatusNotFound {
 			t.Errorf("%v: got %d, want 404", e, status)
 		}
+	}
+	// #3314: the use case wraps what the repository says. Wrapped, a missing bill is
+	// still the caller's mistake.
+	if status, _ := mapMarkInvoicePaymentError(fmt.Errorf("reading the bill: %w", invoice.ErrNotFound)); status != http.StatusNotFound {
+		t.Errorf("wrapped invoice.ErrNotFound: got %d, want 404", status)
 	}
 	// A driver error is still a 500, and still says nothing about the database.
 	boom := fmt.Errorf("reading the transaction: %w", errors.New("pq: connection refused"))

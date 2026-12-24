@@ -186,6 +186,11 @@ func (uc *MarkInvoicePaymentUseCase) mark(transactionID, invoiceID string) error
 	}
 
 	inv, err := uc.invoiceRepo.FindByID(invoiceID)
+	if err != nil && !errors.Is(err, ErrInvoiceNotFound) && isAbsent(err) {
+		// An id Postgres cannot parse names no row either (#3314): it is the
+		// caller's typo, not an outage to retry.
+		return fmt.Errorf("%w: %v", ErrInvoiceNotFound, err)
+	}
 	if err != nil {
 		return fmt.Errorf("reading the bill: %w", err)
 	}

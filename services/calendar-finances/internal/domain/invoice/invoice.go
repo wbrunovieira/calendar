@@ -9,6 +9,13 @@ import (
 	"github.com/google/uuid"
 )
 
+// ErrNotFound is what the repository answers for an id with no bill behind it.
+//
+// A value, not a message: FindByID used to return errors.New("invoice not found"),
+// which nothing could compare against, so a typo in a bill id surfaced as a 500
+// "could not record the invoice payment" with no log line (#3314).
+var ErrNotFound = errors.New("invoice not found")
+
 // Status represents the lifecycle stage of an invoice
 type Status string
 

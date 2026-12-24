@@ -471,7 +471,9 @@ func (f *fakeInvoiceRepo) FindByID(id string) (*invoice.Invoice, error) {
 		loaded := *inv
 		return &loaded, nil
 	}
-	return nil, errors.New("not found")
+	// What the Postgres repository answers for a missing row. A text of its own here
+	// is how #3314 stayed invisible to every unit test.
+	return nil, invoice.ErrNotFound
 }
 
 func (f *fakeInvoiceRepo) FindByBankAccountID(bankAccountID string) ([]*invoice.Invoice, error) {

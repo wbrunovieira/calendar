@@ -818,3 +818,31 @@ func TestMarkInvoicePaymentRefusesAConvertedBill(t *testing.T) {
 		t.Error("a payment was recorded against a bill the bank had already converted")
 	}
 }
+
+// #3314: on 10/12/2026 a payment was linked with a mistyped bill id (d986 for b986).
+// The repository says "no such row" with an error, not with nil, so the use case
+// wrapped it as a failure and the route answered 500 "could not record the invoice
+// payment" -- with nothing in the logs. A missing bill is the caller's mistake and has
+// to read as one.
+func TestMarkPayment_UnknownBillIsNotFoundNotAFailure(t *testing.T) {
+	uc, _, _ := paymentFixture(t)
+	err := uc.Execute("pagamento", "no-such-bill")
+	if !errors.Is(err, ErrInvoiceNotFound) {
+		t.Fatalf("got %v, want ErrInvoiceNotFound", err)
+	}
+	if !errors.Is(err, invoice.ErrNotFound) {
+		t.Fatalf("got %v, want it to be the domain's invoice.ErrNotFound", err)
+	}
+}
+
+// A typo that is not even valid UUID syntax never reaches "no rows": Postgres refuses
+// to parse it, and that came back as a 500 that n8n and the agents retry forever.
+func TestMarkPayment_UnparseableBillIdIsNotFound(t *testing.T) {
+	uc, _, invRepo := paymentFixture(t)
+	invRepo.findByIDErrFor = map[string]error{
+		"4057aa4c-x986": errors.New(`pq: invalid input syntax for type uuid: "4057aa4c-x986"`),
+	}
+	if err := uc.Execute("pagamento", "4057aa4c-x986"); !errors.Is(err, ErrInvoiceNotFound) {
+		t.Fatalf("got %v, want ErrInvoiceNotFound", err)
+	}
+}
