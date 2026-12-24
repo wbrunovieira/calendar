@@ -10,6 +10,7 @@ import { useEventExecution } from '@/hooks/useEventExecution';
 import { useEventsStats } from '@/hooks/useEventsStats';
 import { HOURS_ARRAY } from '@/constants/timeSlotView';
 import { calculateTimeFromOffset } from '@/utils/timeCalculations';
+import { isAllDayEvent } from '@/utils/allDayEvents';
 import { formatDateToString } from '@/utils/calendar/dateHelpers';
 import RecurringEventActionModal from '../modals/RecurringEventActionModal';
 import TimeColumn from '../timeslot/TimeColumn';
@@ -228,6 +229,7 @@ export function TimeSlotView({
   };
 
   const isSingleDay = days.length === 1;
+  const allDayRows = Math.max(0, ...days.map(day => getEventsForDate(day).filter(isAllDayEvent).length));
 
   return (
     <>
@@ -245,7 +247,7 @@ export function TimeSlotView({
 
         <div className={`flex ${isSingleDay ? 'gap-4' : 'gap-3'} max-h-[900px] overflow-y-auto w-full ${isSingleDay ? 'bg-gradient-to-br from-white/5 to-white/0 rounded-2xl p-4 backdrop-blur-sm shadow-2xl' : ''}`}>
           {/* Time column */}
-          <TimeColumn hours={hours} days={days} daysOfWeek={daysOfWeek} />
+          <TimeColumn hours={hours} days={days} daysOfWeek={daysOfWeek} allDayRows={allDayRows} />
 
           {/* Day columns */}
           {days.map((date, dayIndex) => {
@@ -261,6 +263,7 @@ export function TimeSlotView({
                 dayIndex={dayIndex}
                 isToday={isToday}
                 dayEvents={dayEvents}
+                allDayRows={allDayRows}
                 categories={categories}
                 categoryTypes={categoryTypes}
                 hours={hours}

@@ -6,9 +6,11 @@
 import { Event, Category, CategoryType } from '@/types/calendar';
 import { calendars } from '@/data/calendars';
 import { calculateTimeFromOffset } from '@/utils/timeCalculations';
+import { isAllDayEvent } from '@/utils/allDayEvents';
 import { formatDateToString } from '@/utils/calendar/dateHelpers';
 import TimeSlotDayHeader from '../timeslot/TimeSlotDayHeader';
 import TimeSlotGrid from '../timeslot/TimeSlotGrid';
+import { AllDayEventChip, AllDayRow } from '../timeslot/AllDayRow';
 import TimeSlotEventCard from '../timeslot/TimeSlotEventCard';
 import EmptyDayMessage from '../ui/common/EmptyDayMessage';
 
@@ -23,6 +25,7 @@ interface TimeSlotDayColumnProps {
   dayIndex: number;
   isToday: boolean;
   dayEvents: Event[];
+  allDayRows: number;
   categories: Category[];
   categoryTypes: CategoryType[];
   hours: number[];
@@ -50,6 +53,7 @@ export default function TimeSlotDayColumn({
   dayIndex,
   isToday,
   dayEvents,
+  allDayRows,
   categories,
   categoryTypes,
   hours,
@@ -71,8 +75,11 @@ export default function TimeSlotDayColumn({
   onEventEdit,
   onEventDelete,
 }: TimeSlotDayColumnProps) {
+  const allDayEvents = dayEvents.filter(isAllDayEvent);
+  const timedEvents = dayEvents.filter(event => !isAllDayEvent(event));
+
   // Calculate event positions for this day
-  const eventsWithTimes = dayEvents.map(event => {
+  const eventsWithTimes = timedEvents.map(event => {
     const startTotalMinutes = event.startTime.split(':').map(Number).reduce((h, m) => h * 60 + m);
     const endTotalMinutes = event.endTime ? event.endTime.split(':').map(Number).reduce((h, m) => h * 60 + m) : startTotalMinutes + 60;
     return {
@@ -154,6 +161,33 @@ export default function TimeSlotDayColumn({
     }
   };
 
+  const describeEvent = (event: Event) => {
+    // Use category from API if available, otherwise fallback to local categories array
+    const category = event.category || categories.find(c => c.id === event.categoryId);
+    // Use categoryType from event if available, otherwise try to find by categoryTypeId or legacy category.type
+    const categoryType = event.categoryType ||
+      (event.categoryTypeId ? categoryTypes.find(ct => ct.id === event.categoryTypeId) : undefined) ||
+      (category?.type ? categoryTypes.find(ct => ct.value === category.type) : undefined);
+
+    const executionDate = formatDateToString(date);
+    // executionDate é string, pega só a parte da data
+    const execution = event.executions?.find(exec => {
+      const execDate = exec.executionDate
+        ? (typeof exec.executionDate === 'string' ? exec.executionDate.split('T')[0] : formatDateToString(new Date(exec.executionDate)))
+        : '';
+      return execDate === executionDate;
+    });
+
+    return {
+      category,
+      categoryType,
+      executionDate,
+      isCompleted: execution?.completed || false,
+      // Use originalEventId for recurring events, otherwise use the regular id
+      eventIdForApi: event.originalEventId || event.id,
+    };
+  };
+
   const isSingleDay = daysCount === 1;
 
   console.log('[TimeSlotDayColumn] isSingleDay:', isSingleDay, 'daysCount:', daysCount);
@@ -171,6 +205,24 @@ export default function TimeSlotDayColumn({
         stats={dayStats}
       />
 
+      <AllDayRow rows={allDayRows}>
+        {allDayEvents.map(event => {
+          const { category, isCompleted, eventIdForApi } = describeEvent(event);
+          return (
+            <AllDayEventChip
+              key={event.id}
+              title={event.title}
+              color={category?.color}
+              icon={category?.icon}
+              isCompleted={isCompleted}
+              onEdit={onEventEdit ? (e) => onEventEdit(event, e) : undefined}
+              onToggleExecution={(e) => onEventToggleExecution(eventIdForApi, date, isCompleted, e)}
+              onDelete={(e) => onEventDelete(event, e)}
+            />
+          );
+        })}
+      </AllDayRow>
+
       {/* Time grid for this day */}
       <div
         className={`flex-1 relative border-l min-h-[1632px] transition-all duration-300 cursor-pointer ${
@@ -186,27 +238,10 @@ export default function TimeSlotDayColumn({
         <TimeSlotGrid hours={hours} />
 
         {/* Events positioned absolutely */}
-        {dayEvents.map((event) => {
-          // Use category from API if available, otherwise fallback to local categories array
-          const category = event.category || categories.find(c => c.id === event.categoryId);
-          // Use categoryType from event if available, otherwise try to find by categoryTypeId or legacy category.type
-          const categoryType = event.categoryType ||
-            (event.categoryTypeId ? categoryTypes.find(ct => ct.id === event.categoryTypeId) : undefined) ||
-            (category?.type ? categoryTypes.find(ct => ct.value === category.type) : undefined);
-
+        {timedEvents.map((event) => {
+          const { category, categoryType, executionDate, isCompleted, eventIdForApi } = describeEvent(event);
           const calendar = calendars.find(c => c.id === event.calendarId);
-          const executionDate = formatDateToString(date);
           const positionInfo = eventPositions.get(event.id) || { column: 0, totalColumns: 1 };
-          // executionDate é string, pega só a parte da data
-          const execution = event.executions?.find(exec => {
-            const execDate = exec.executionDate
-              ? (typeof exec.executionDate === 'string' ? exec.executionDate.split('T')[0] : formatDateToString(new Date(exec.executionDate)))
-              : '';
-            return execDate === executionDate;
-          });
-          const isCompleted = execution?.completed || false;
-          // Use originalEventId for recurring events, otherwise use the regular id
-          const eventIdForApi = event.originalEventId || event.id;
 
           return (
             <TimeSlotEventCard
