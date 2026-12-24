@@ -54,16 +54,19 @@ EXPECTED_CONTAINERS=(
 # Endpoints: "label|url|expected_http_codes" (comma-separated)
 ENDPOINTS=(
     "Calendar API|https://calendar-api.wbdigitalsolutions.com/|200"
-    "Finances API|https://calendar-finances.wbdigitalsolutions.com/|200"
-    "Health API|https://calendar-health.wbdigitalsolutions.com/api/v1/health|200"
-    "Agents API|https://agents.wbdigitalsolutions.com/health|200"
+    # Probed on the loopback: from outside, Authelia answers 401/302 whether or not the
+    # service behind it is up. That raised daily false alarms for the healthy APIs and
+    # reported a dead Langfuse as fine.
+    "Finances API|http://127.0.0.1:3335/health|200"
+    "Health API|http://127.0.0.1:3336/api/v1/health|200"
+    "Agents API|http://127.0.0.1:3337/health|200"
     # 302 = Authelia login, 307 = the app's own login (after Authelia is removed)
     "Calendar UI|https://calendar.wbdigitalsolutions.com/|302,307"
     "Finances UI|https://finances.wbdigitalsolutions.com/|302,307"
     "Health UI|https://health.wbdigitalsolutions.com/|302,307"
-    "Langfuse|https://calendar-langfuse.wbdigitalsolutions.com/|302"
+    "Langfuse|http://127.0.0.1:3100/api/public/health|200"
     "Authelia|http://127.0.0.1:9092/api/health|200"
-    "Projects|https://projects.wbdigitalsolutions.com/|302"
+    "Projects|https://projects.wbdigitalsolutions.com/|302,307"
 )
 
 # Routes that must refuse an anonymous request: "label|url". Closed means 401/403 (APIs) or
